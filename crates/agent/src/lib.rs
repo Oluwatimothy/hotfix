@@ -55,7 +55,11 @@ impl Config {
     }
 }
 
+/// What an order is like: goes up when an agent of before would misunderstand one.
+pub const SPEAKS: u32 = 1;
+
 /// The most that the files of one order may come to.
+#[cfg(feature = "service")]
 const MOST: u64 = 128 << 20;
 
 /// The files of an order.

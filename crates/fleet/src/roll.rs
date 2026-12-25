@@ -2,13 +2,15 @@
 //! the first sign of harm.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 use virtax::{Machine, Phase};
 
 use crate::copy::is_copy;
@@ -19,8 +21,12 @@ const FIRST: usize = 1;
 const GROWS: usize = 4;
 /// Machines of one kernel that are asked for a copy, before it is given up to have one.
 const ASKED_FOR_A_COPY: usize = 3;
-/// Machines that are told at the same time.
+/// Machines that are seen to at the same time.
 const AT_ONCE: usize = 64;
+/// A machine stands still until the last of its processors has stopped, and they stop late where many machines want the
+/// processors of one worker. So the machines of a worker are changed in turn. Few take longer than this, and one that
+/// does, because a task of it is where the change goes, does not keep the others waiting.
+const TURN: Duration = Duration::from_secs(1);
 
 /// What came of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,25 +148,35 @@ impl Fleet {
 
     /// Sees to many machines at a time, and says how each stands as soon as it is known.
     pub async fn see_all(&self, machines: Vec<Machine>, wanted: &Wanted, go: Go, says: Option<&mpsc::Sender<Said>>) -> Vec<Seen> {
-        let (mut left, mut at_work, mut all) = (machines.into_iter(), JoinSet::new(), Vec::new());
-        loop {
-            while at_work.len() < AT_ONCE
-                && let Some(machine) = left.next()
-            {
-                let (fleet, wanted) = (self.clone(), wanted.clone());
-                at_work.spawn(async move { fleet.see(machine, &wanted, go).await });
-            }
-            match at_work.join_next().await {
-                Some(Ok(seen)) => {
-                    if let Some(says) = says {
-                        let _ = says.send(Said::Seen(Box::new(seen.clone()))).await;
-                    }
-                    all.push(seen);
+        let (slots, mut turns) = (Arc::new(Semaphore::new(AT_ONCE)), BTreeMap::<_, Arc<Semaphore>>::new());
+        let mut at_work = JoinSet::new();
+        for machine in machines {
+            let changes = go >= Go::Tell && machine.phase == Phase::Running;
+            let turn = changes.then(|| turns.entry(machine.on.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone());
+            let (fleet, wanted, slots) = (self.clone(), wanted.clone(), slots.clone());
+            at_work.spawn(async move {
+                let turn = match &turn {
+                    Some(turn) => turn.acquire().await.ok(),
+                    None => None,
+                };
+                let _slot = slots.acquire().await;
+                let mut seen = pin!(fleet.see(machine, &wanted, go));
+                if let Ok(seen) = timeout(TURN, &mut seen).await {
+                    return seen;
                 }
-                Some(Err(_)) => {}
-                None => return all,
-            }
+                drop(turn);
+                seen.await
+            });
         }
+        let mut all = Vec::new();
+        while let Some(seen) = at_work.join_next().await {
+            let Ok(seen) = seen else { continue };
+            if let Some(says) = says {
+                let _ = says.send(Said::Seen(Box::new(seen.clone()))).await;
+            }
+            all.push(seen);
+        }
+        all
     }
 
     /// Gets machines to what is wanted. First every one of them is only asked how it stands. For each kernel among

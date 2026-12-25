@@ -14,7 +14,7 @@ use hotfix_fix::{Fix, Kernel, Trust};
 use prost::Message;
 
 use crate::proto::{self, Order, Probe, Report};
-use crate::{Config, engine, kernel, unpack};
+use crate::{Config, SPEAKS, engine, kernel, unpack};
 
 const PROBE_MOST: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(1);
@@ -277,6 +277,7 @@ impl Keeper {
                 kept_ns: nanoseconds(last.kept_for),
                 inside: last.inside,
             }),
+            speaks: SPEAKS,
             boot: self.boot.clone(),
             tainted: fs::read_to_string("/proc/sys/kernel/tainted").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0),
         }

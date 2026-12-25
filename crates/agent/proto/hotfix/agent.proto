@@ -47,6 +47,9 @@ message Report {
   string boot = 8;
   // The kernel's own flags for what went wrong in it since it started, as /proc/sys/kernel/tainted has them.
   uint64 tainted = 9;
+  // Which orders the agent understands. It stays in a machine's memory for as long as that has not started again, so
+  // agents of every version there ever was may be out there.
+  uint32 speaks = 10;
 }
 
 message Fix {

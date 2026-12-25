@@ -5,7 +5,7 @@ use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use hotfix_agent::Config;
+use hotfix_agent::{Config, SPEAKS};
 use hotfix_agent::proto::{Order, Probe, Report};
 use virtax::{Kind, Machine, Phase, UsesService};
 
@@ -207,6 +207,9 @@ impl Fleet {
                 report => report?,
             }
         };
+        if report.speaks != SPEAKS {
+            return Ok(Standing::Not("its agent is of another version, and is replaced only when the machine starts anew".into()));
+        }
         let before = report.tainted;
         if !is_right(&report, wanted) && tell {
             let has = |id: &str| report.fixes.iter().any(|fix| fix.id == id && !fix.name.is_empty());
