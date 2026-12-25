@@ -1,6 +1,7 @@
 //! The kernel this runs on: which one it is, where it is, and the modules it is given.
 
 use std::fs;
+use std::io::{BufRead, BufReader};
 
 use anyhow::{Context, Result, bail, ensure};
 use hotfix_fix::{Kernel, Module, hex, link};
@@ -38,11 +39,15 @@ fn build_id(mut notes: &[u8]) -> Option<String> {
 ///
 /// When the kernel does not tell, as it does only the machine's root.
 pub fn text() -> Result<u64> {
-    let symbols = fs::read_to_string("/proc/kallsyms")?;
-    let line = symbols.lines().find(|line| line.ends_with(" _text")).context("the kernel does not say where it is")?;
-    let address = u64::from_str_radix(line.split(' ').next().unwrap_or_default(), 16)?;
-    ensure!(address != 0, "the kernel does not say where it is");
-    Ok(address)
+    /* It is among the first of some 200,000, each of which the kernel writes out only as it is read. */
+    for line in BufReader::new(fs::File::open("/proc/kallsyms")?).lines() {
+        if let Some((address, "T _text")) = line?.split_once(' ') {
+            let address = u64::from_str_radix(address, 16)?;
+            ensure!(address != 0, "the kernel does not show where it is");
+            return Ok(address);
+        }
+    }
+    bail!("the kernel does not say where it is")
 }
 
 /// Links `code` to where the running kernel is, and has the kernel load it. One that is loaded already is fine.

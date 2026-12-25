@@ -47,8 +47,17 @@ impl Turns {
 
     fn sum(&mut self, what: &str) {
         self.stopped.sort();
-        let at = |part: usize| self.stopped.get((self.stopped.len() * part / 100).min(self.stopped.len().max(1) - 1)).copied().unwrap_or_default();
-        println!("{what}: {} moves, stood still p50 {:?}, p99 {:?}, most {:?}; {} not made", self.stopped.len(), at(50), at(99), at(100), self.wrong);
+        let at = |part: usize| {
+            self.stopped.get((self.stopped.len() * part / 100).min(self.stopped.len().max(1) - 1)).copied().unwrap_or_default()
+        };
+        println!(
+            "{what}: {} moves, stood still p50 {:?}, p99 {:?}, most {:?}; {} not made",
+            self.stopped.len(),
+            at(50),
+            at(99),
+            at(100),
+            self.wrong
+        );
         *self = Self::default();
     }
 }

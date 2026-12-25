@@ -25,7 +25,8 @@ use crate::fleet::cleanly;
 
 const PAGE: &str = include_str!("page.html");
 /// The page brings all it needs, and may load nothing from anywhere else.
-const ALLOWED: &str = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:";
+const ALLOWED: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:";
 /// A rollout changes a lot at once. The page hears of it no more often than this.
 const TELLS_EVERY: Duration = Duration::from_millis(50);
 
@@ -38,7 +39,8 @@ async fn state(State(board): State<watch::Receiver<Board>>) -> Json<Board> {
 }
 
 async fn changes(State(board): State<watch::Receiver<Board>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let changes = WatchStream::new(board).throttle(TELLS_EVERY).filter_map(|board| Event::default().json_data(board).ok()).map(Ok);
+    let changes =
+        WatchStream::new(board).throttle(TELLS_EVERY).filter_map(|board| Event::default().json_data(board).ok()).map(Ok);
     Sse::new(changes).keep_alive(KeepAlive::default())
 }
 

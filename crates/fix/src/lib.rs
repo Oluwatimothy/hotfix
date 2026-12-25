@@ -134,10 +134,7 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
 /// The hash of `bytes`, as a [`Part`] gives it.
 #[must_use]
 pub fn part_of(bytes: &[u8]) -> Part {
-    Part {
-        length: bytes.len(),
-        sha256: sha256(bytes),
-    }
+    Part { length: bytes.len(), sha256: sha256(bytes) }
 }
 
 #[must_use]
@@ -190,8 +187,8 @@ impl Fix {
 
         let mut rest = &signed[MAGIC.len()..];
         let length = u32::from_le_bytes(take(&mut rest, 4)?.try_into()?);
-        let manifest: Manifest = serde_json::from_slice(take(&mut rest, usize::try_from(length)?)?)
-            .context("the manifest is not understood")?;
+        let manifest: Manifest =
+            serde_json::from_slice(take(&mut rest, usize::try_from(length)?)?).context("the manifest is not understood")?;
         let mut part = |part: &Part| -> Result<Vec<u8>> {
             let bytes = take(&mut rest, part.length)?;
             ensure!(sha256(bytes) == part.sha256, "a part of the fix is not what its manifest says");

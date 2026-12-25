@@ -231,7 +231,9 @@ impl Keeper {
             Err(error) => (engine::State::default(), format!("{error:#}")),
         };
         let wanted = self.wanted();
-        if trouble.is_empty() && let Err(error) = lost(&state) {
+        if trouble.is_empty()
+            && let Err(error) = lost(&state)
+        {
             trouble = format!("{error:#}");
         }
         let mut ids = wanted.clone();

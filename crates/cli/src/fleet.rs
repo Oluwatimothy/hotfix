@@ -52,7 +52,8 @@ fn line(seen: &Seen) -> String {
             let report = seen.report.as_ref();
             let count = report.map_or(0, |report| report.fixes.iter().filter(|fix| fix.in_force).count());
             let last = report.and_then(|report| report.last.as_ref()).filter(|_| seen.told);
-            let still = last.map(|last| format!(", stood still for {:.0} us", Duration::from_nanos(last.stopped_ns).as_secs_f64() * 1e6));
+            let still =
+                last.map(|last| format!(", stood still for {:.0} us", Duration::from_nanos(last.stopped_ns).as_secs_f64() * 1e6));
             let asleep = if machine.phase == Phase::Running { "" } else { ", and asleep again" };
             format!("{count} in force{}{asleep}", still.unwrap_or_default())
         }
@@ -138,7 +139,9 @@ pub async fn bake(args: &WantedArgs, points: &[String], soak: Duration) -> Resul
         for point in stale {
             let begun = Instant::now();
             match fleet.bake(&point, &wanted, soak).await {
-                Ok(new) => println!("{}  {:<20} is now {new}  ({:.0} ms)", point.id, point.name, begun.elapsed().as_secs_f64() * 1e3),
+                Ok(new) => {
+                    println!("{}  {:<20} is now {new}  ({:.0} ms)", point.id, point.name, begun.elapsed().as_secs_f64() * 1e3)
+                }
                 Err(error) => {
                     println!("{}  {:<20} stays as it is: {error:#}", point.id, point.name);
                     all = ExitCode::FAILURE;

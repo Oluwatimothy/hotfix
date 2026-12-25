@@ -125,8 +125,16 @@ fn table(kernel: &Kernel, id: &str, emitted: &[Emitted]) -> Result<String> {
         writeln!(funcs, " }},")?;
     }
     for (number, constant) in emitted.iter().flat_map(|emitted| &emitted.constants).enumerate() {
-        writeln!(externs, "extern char place_{number}[] asm(\"{}\"), from_{number}[] asm(\"{}\");", constant.place, constant.from)?;
-        writeln!(constants, "\t{{ .place = place_{number} + {}, .from = from_{number}, .bytes = {} }},", constant.at, constant.bytes)?;
+        writeln!(
+            externs,
+            "extern char place_{number}[] asm(\"{}\"), from_{number}[] asm(\"{}\");",
+            constant.place, constant.from
+        )?;
+        writeln!(
+            constants,
+            "\t{{ .place = place_{number} + {}, .from = from_{number}, .bytes = {} }},",
+            constant.at, constant.bytes
+        )?;
     }
     Ok(format!(
         "// SPDX-License-Identifier: GPL-2.0-only\n/* Made by the forge. */\n#include \"hotfix.h\"\n\n{externs}\n{bytes}\n\

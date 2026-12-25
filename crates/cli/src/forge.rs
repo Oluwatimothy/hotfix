@@ -36,9 +36,7 @@ pub fn forge(args: &ForgeArgs) -> Result<ExitCode> {
     let forged = match (&patches[..], &history) {
         _ if forge.has(&patches)? => forge.nothing_to_do(&args.name, &patches, Needless::HasIt),
         /* One commit out of a history can bring what it needs along. */
-        ([one], Some(history)) if !Path::new(&args.changes[0]).is_file() => {
-            forge.forge_after(&args.name, one, history, probe)
-        }
+        ([one], Some(history)) if !Path::new(&args.changes[0]).is_file() => forge.forge_after(&args.name, one, history, probe),
         _ => forge.forge(&args.name, &patches, probe),
     };
     let fix = match forged {
@@ -70,7 +68,10 @@ fn describe(manifest: &Manifest) {
         println!("  nothing to do: {why}");
     }
     for function in &manifest.functions {
-        println!("  {}  {} at {:#x}, {} bytes, now {}", function.file, function.name, function.address, function.size, function.new_size);
+        println!(
+            "  {}  {} at {:#x}, {} bytes, now {}",
+            function.file, function.name, function.address, function.size, function.new_size
+        );
     }
     if manifest.probe.is_some() {
         println!("  brings its own test");

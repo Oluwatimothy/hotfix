@@ -35,11 +35,8 @@ fn skipped(instruction: &Instruction) -> bool {
 /// Finds the function that `function` of `object` became.
 pub fn find(kernel: &Kernel, unit: &Unit, object: &Object, tables: &Tables, function: usize) -> Result<Found> {
     let symbol = &object.symbols[function];
-    let candidates = if symbol.global {
-        kernel.global(&symbol.name).into_iter().collect()
-    } else {
-        kernel.statics(&symbol.name, unit.file())
-    };
+    let candidates =
+        if symbol.global { kernel.global(&symbol.name).into_iter().collect() } else { kernel.statics(&symbol.name, unit.file()) };
     if candidates.is_empty() {
         refuse!(NotTheRunningCode, "{} is not in the running kernel", symbol.name);
     }
@@ -149,8 +146,7 @@ fn agree(kernel: &Kernel, object: &Object, tables: &Tables, function: usize, the
     let (mut paired, mut inside) = (HashMap::new(), Vec::new());
     let (mut our, mut their) = (ours.next(), theirs.next());
     let code = object.code(function);
-    loop {
-        let Some((a, a_at)) = our else { break };
+    while let Some((a, a_at)) = our {
         /* Its jump is there if the kernel's own list of them has it. The next instruction may well be another jump. */
         let on = |b: &Instruction| kernel.rewritten(b.ip(), b.ip() + 1).next().is_some() && alike(&a, b);
         if keys.contains(&a.ip()) && !their.as_ref().is_some_and(|(b, _)| on(b)) {
@@ -197,9 +193,7 @@ fn agree(kernel: &Kernel, object: &Object, tables: &Tables, function: usize, the
                         }
                         None
                     }
-                    _ => object
-                        .thing_meant(section, offset)
-                        .map(|thing| (thing, object.symbols[thing].offset)),
+                    _ => object.thing_meant(section, offset).map(|thing| (thing, object.symbols[thing].offset)),
                 },
             };
             let Some((thing, start)) = thing else { continue };
@@ -221,7 +215,10 @@ fn agree(kernel: &Kernel, object: &Object, tables: &Tables, function: usize, the
         if !displaced && a.is_ip_rel_memory_operand() && b.is_ip_rel_memory_operand() {
             /* The function's own address, which the assembler knew: how the kernel notes down where it was. */
             inside.push((a.ip_rel_memory_address(), b.ip_rel_memory_address()));
-        } else if !displaced && a.memory_displacement64() != b.memory_displacement64() && a.op_kinds().any(|kind| kind == OpKind::Memory) {
+        } else if !displaced
+            && a.memory_displacement64() != b.memory_displacement64()
+            && a.op_kinds().any(|kind| kind == OpKind::Memory)
+        {
             return part("which is about another place");
         }
         if !immediate && immediates(&a) != immediates(&b) {
@@ -243,7 +240,11 @@ fn agree(kernel: &Kernel, object: &Object, tables: &Tables, function: usize, the
         let y = next(kernel.bytes(there.address, there.size)?, there.address, y);
         let to = paired.get(&x).copied().unwrap_or(end);
         if to != y {
-            return Ok(Err(format!("a jump goes to {:#x} in the one and {:#x} in the other", x - symbol.offset, y.wrapping_sub(there.address))));
+            return Ok(Err(format!(
+                "a jump goes to {:#x} in the one and {:#x} in the other",
+                x - symbol.offset,
+                y.wrapping_sub(there.address)
+            )));
         }
     }
     Ok(Ok(found))

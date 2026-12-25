@@ -87,9 +87,8 @@ impl Kernel {
             rewritten: Vec::new(),
             untouchable: BTreeSet::new(),
         };
-        let sites = |name: &str| {
-            file.section_by_name(name).map(|section| (section.address(), section.address() + section.size()))
-        };
+        let sites =
+            |name: &str| file.section_by_name(name).map(|section| (section.address(), section.address() + section.size()));
         kernel.find_rewritten(&sites)?;
         kernel.find_untouchable()?;
         Ok(kernel)
@@ -120,9 +119,7 @@ impl Kernel {
 
     /// The statics of this name in source files of that name.
     pub fn statics(&self, name: &str, file: &str) -> Vec<&Symbol> {
-        self.all(name)
-            .filter(|symbol| symbol.file.is_some_and(|at| self.files[at as usize] == file))
-            .collect()
+        self.all(name).filter(|symbol| symbol.file.is_some_and(|at| self.files[at as usize] == file)).collect()
     }
 
     /// The bytes in a span that the kernel may have changed by now.

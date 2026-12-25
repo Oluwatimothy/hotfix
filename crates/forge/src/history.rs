@@ -43,7 +43,8 @@ impl History {
     pub fn patch(&self, commit: &str) -> Result<Patch> {
         let id = self.git(&["rev-parse", "--verify", "--end-of-options", &format!("{commit}^{{commit}}")])?.trim().to_owned();
         let title = self.git(&["show", "--no-patch", "--format=%s", &id])?.trim().to_owned();
-        let text = self.git(&["diff-tree", "-p", "--no-color", "--no-ext-diff", "--no-renames", "--full-index", "--root", &id])?;
+        let text =
+            self.git(&["diff-tree", "-p", "--no-color", "--no-ext-diff", "--no-renames", "--full-index", "--root", &id])?;
         Ok(Patch { commit: Commit { id, title, needed: false }, text })
     }
 }
@@ -88,8 +89,19 @@ impl<'history> Since<'history> {
 
     /// The first change that wrote one of `names` into a file, and is not in `already`.
     pub fn that_brought(&self, names: &[String], already: &[Patch]) -> Result<Option<Patch>> {
-        for (range, name) in [&self.range, &self.later].into_iter().flat_map(|range| names.iter().map(move |name| (range, name))) {
-            let list = self.history.git(&["log", "--reverse", "--no-merges", "--format=%H", &format!("-S{name}"), range, "--", "*.h", "*.c"])?;
+        for (range, name) in [&self.range, &self.later].into_iter().flat_map(|range| names.iter().map(move |name| (range, name)))
+        {
+            let list = self.history.git(&[
+                "log",
+                "--reverse",
+                "--no-merges",
+                "--format=%H",
+                &format!("-S{name}"),
+                range,
+                "--",
+                "*.h",
+                "*.c",
+            ])?;
             for id in list.lines().filter(|id| already.iter().all(|patch| patch.commit.id != **id)) {
                 let patch = self.history.patch(id)?;
                 if patch.text.lines().any(|line| line.starts_with('+') && line.contains(name.as_str())) {
@@ -115,7 +127,8 @@ impl<'history> Since<'history> {
 
 /// The names a compiler says it does not know, or knows otherwise than they are used.
 pub fn unknown_names(error: &str) -> Vec<String> {
-    const SAYS: [&str; 6] = ["implicit declaration", "undeclared", "has no member named", "unknown type name", "to function", "undefined type"];
+    const SAYS: [&str; 6] =
+        ["implicit declaration", "undeclared", "has no member named", "unknown type name", "to function", "undefined type"];
     if !SAYS.iter().any(|says| error.contains(says)) {
         return Vec::new();
     }
@@ -135,7 +148,10 @@ mod tests {
     #[test]
     fn a_compiler_s_words_name_what_is_missing() {
         let says = |error: &str| unknown_names(error).join(" ");
-        assert_eq!(says("mm/rmap.c:1:2: error: implicit declaration of function 'clamped_end' [-Werror=implicit-function-declaration]"), "clamped_end");
+        assert_eq!(
+            says("mm/rmap.c:1:2: error: implicit declaration of function 'clamped_end' [-Werror=implicit-function-declaration]"),
+            "clamped_end"
+        );
         assert_eq!(says("a.c:1:2: error: 'struct sock' has no member named 'sk_new'"), "sk_new sock");
         assert_eq!(says("a.c:1:2: error: 'LIMIT' undeclared (first use in this function)"), "LIMIT");
         assert_eq!(says("a.c:1:2: error: expected ';' before 'return'"), "");

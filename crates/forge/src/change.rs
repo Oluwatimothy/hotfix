@@ -94,6 +94,14 @@ struct Shape {
     holes: Vec<(u64, RelocationType, Target)>,
 }
 
+/// A function's code, and what each table of the kernel says of it: the table's name, the entry, and the code that the
+/// entry has put in the function's place.
+#[derive(Debug, PartialEq, Eq)]
+struct Whole {
+    code: Shape,
+    tables: Vec<(String, Shape, Option<Shape>)>,
+}
+
 struct Side<'object> {
     object: &'object Object,
     tables: Tables,
@@ -117,7 +125,14 @@ impl<'object> Side<'object> {
     }
 
     /// `length` bytes of a section, as they are apart from where everything landed.
-    fn shape(&self, section: &Section, from: u64, length: u64, code: Option<&Code>, named: &dyn Fn(usize) -> String) -> Result<Shape> {
+    fn shape(
+        &self,
+        section: &Section,
+        from: u64,
+        length: u64,
+        code: Option<&Code>,
+        named: &dyn Fn(usize) -> String,
+    ) -> Result<Shape> {
         let mut bytes = if section.zeroes {
             Vec::new()
         } else {
@@ -134,7 +149,7 @@ impl<'object> Side<'object> {
     }
 
     /// A function's code, and all the kernel's tables say of it.
-    fn whole(&self, function: usize, named: &dyn Fn(usize) -> String) -> Result<(Shape, Vec<(String, Shape, Option<Shape>)>)> {
+    fn whole(&self, function: usize, named: &dyn Fn(usize) -> String) -> Result<Whole> {
         let symbol = &self.object.symbols[function];
         let (index, section) = self.object.section_of(function).context("a function is nowhere")?;
         let code = self.object.code(function);
@@ -151,7 +166,7 @@ impl<'object> Side<'object> {
             shape.bytes[from..usize::try_from(end - symbol.offset)?].fill(0);
             shape.holes.push((at - symbol.offset, RelocationType(u32::MAX), Target::Named(other, 0)));
         }
-        let mut said = Vec::new();
+        let mut tables = Vec::new();
         for entry in self.tables.of(function) {
             let table = &self.object.sections[entry.section];
             let length = entry_length(&table.name).context("a table is not known")?;
@@ -162,7 +177,9 @@ impl<'object> Side<'object> {
                 "__bug_table" => about.bytes[8..10].fill(0),
                 ".altinstructions" => {
                     let reloc = table.relocs_in(entry.at + 4, entry.at + 5).first().context("an alternative has no code")?;
-                    let (Ok(at), offset) = self.object.aim(reloc, None)? else { refuse!(Unknown, "an alternative is in another object") };
+                    let (Ok(at), offset) = self.object.aim(reloc, None)? else {
+                        refuse!(Unknown, "an alternative is in another object")
+                    };
                     let replacement = &self.object.sections[at];
                     let (from, size) = (u64::try_from(offset)?, u64::from(table.data[usize::try_from(entry.at + 13)?]));
                     instead = Some(self.shape(replacement, from, size, Some(&replacement.code(from, size)?), named)?);
@@ -170,9 +187,9 @@ impl<'object> Side<'object> {
                 }
                 _ => {}
             }
-            said.push((table.name.clone(), about, instead));
+            tables.push((table.name.clone(), about, instead));
         }
-        Ok((shape, said))
+        Ok(Whole { code: shape, tables })
     }
 }
 
@@ -390,7 +407,8 @@ impl Change {
             }
         }
         for (index, other) in self.after.sections.iter().enumerate() {
-            if other.is_code() || entry_length(&other.name).is_some() || is_left_out(other) && !other.name.starts_with(".discard") {
+            if other.is_code() || entry_length(&other.name).is_some() || is_left_out(other) && !other.name.starts_with(".discard")
+            {
                 continue;
             }
             if LEFT_OUT.iter().any(|left_out| other.name.starts_with(left_out)) {
@@ -429,7 +447,7 @@ fn check_data(name: &str, section: &Section) -> Result<()> {
         refuse!(Data, "it brings {name}, of which each processor would need its own");
     }
     let special = section.name.starts_with(".data..") || section.name.starts_with(".rodata..");
-    let plain = PLAIN_DATA.iter().any(|plain| section.name.starts_with(plain) && (!special || plain.contains(".."))) ;
+    let plain = PLAIN_DATA.iter().any(|plain| section.name.starts_with(plain) && (!special || plain.contains("..")));
     if !plain {
         refuse!(Data, "it brings {name} into {}, which the kernel only reads as it starts", section.name);
     }
@@ -439,9 +457,11 @@ fn check_data(name: &str, section: &Section) -> Result<()> {
 impl Change {
     /// The function of this name before the change.
     pub fn before_function(&self, name: &str) -> Option<usize> {
-        let at = self.before.symbols.iter().position(|symbol| {
-            symbol.kind == Kind::Function && symbol.section.is_some() && symbol.name == name
-        })?;
+        let at = self
+            .before
+            .symbols
+            .iter()
+            .position(|symbol| symbol.kind == Kind::Function && symbol.section.is_some() && symbol.name == name)?;
         let symbol = &self.before.symbols[at];
         self.before.thing_at(symbol.section?, symbol.offset)
     }

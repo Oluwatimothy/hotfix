@@ -149,10 +149,9 @@ impl Fleet {
     /// things that was.
     async fn take_away(&self, these: impl Fn(&str, Option<SystemTime>) -> bool) -> Result<usize> {
         let these = |labels: &BTreeMap<String, String>, made| labels.get(LABEL).is_some_and(|of| these(of, made));
-        let (machines, points) = tokio::try_join!(
-            async { self.client.machines().list().name(NAME).await },
-            async { self.client.points().list().name(NAME).await },
-        )?;
+        let (machines, points) = tokio::try_join!(async { self.client.machines().list().name(NAME).await }, async {
+            self.client.points().list().name(NAME).await
+        },)?;
         let mut count = 0;
         for machine in machines.iter().filter(|machine| these(&machine.labels, machine.made)) {
             let handle = self.client.machine(&machine.id);
@@ -170,7 +169,9 @@ impl Fleet {
             self.client.point(&point.id).remove().await?;
             count += 1;
         }
-        for network in self.client.networks().list().name(NAME).await?.iter().filter(|network| these(&network.labels, network.made)) {
+        for network in
+            self.client.networks().list().name(NAME).await?.iter().filter(|network| these(&network.labels, network.made))
+        {
             self.client.network(&network.id).remove().await?;
             count += 1;
         }

@@ -34,7 +34,9 @@ async fn call<Answer: Message + Default>(
 
 /// What `answer` comes to, unless it does not come: a kernel that is not well may let a call wait for ever.
 async fn in_time<Answer>(answer: impl Future<Output = Result<Answer, virtax::Error>>) -> Result<Result<Answer, virtax::Error>> {
-    tokio::time::timeout(ANSWERS_WITHIN, answer).await.with_context(|| format!("the agent has not answered for {ANSWERS_WITHIN:?}"))
+    tokio::time::timeout(ANSWERS_WITHIN, answer)
+        .await
+        .with_context(|| format!("the agent has not answered for {ANSWERS_WITHIN:?}"))
 }
 
 /// How things are in the machine. Its agent may still be starting.

@@ -202,7 +202,9 @@ impl Keep {
                     self.board.send_modify(|board| board.cluster = None);
                     return events;
                 }
-                Err(error) => self.board.send_modify(|board| board.cluster = Some(format!("the cluster does not answer: {error:#}"))),
+                Err(error) => {
+                    self.board.send_modify(|board| board.cluster = Some(format!("the cluster does not answer: {error:#}")))
+                }
             }
         }
     }
@@ -365,7 +367,8 @@ impl Keep {
     }
 
     fn files(&self) -> Result<Vec<(PathBuf, u64, SystemTime)>> {
-        let entries = std::fs::read_dir(&self.directory).with_context(|| format!("{} cannot be read", self.directory.display()))?;
+        let entries =
+            std::fs::read_dir(&self.directory).with_context(|| format!("{} cannot be read", self.directory.display()))?;
         let files = entries.map(|entry| {
             let entry = entry?;
             let about = entry.metadata()?;

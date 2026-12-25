@@ -80,12 +80,17 @@ impl Tree {
 
     /// Takes in what the kernel's build kept of one object.
     fn take(&mut self, kept: &str) {
-        let Some((object, command)) = kept.lines().next().and_then(|line| line.strip_prefix("savedcmd_")?.split_once(" := ")) else {
+        let Some((object, command)) = kept.lines().next().and_then(|line| line.strip_prefix("savedcmd_")?.split_once(" := "))
+        else {
             return;
         };
         let source = kept.lines().find_map(|line| line.strip_prefix("source_")?.split_once(" := "));
         let Some((_, source)) = source.filter(|(_, source)| source.ends_with(".c")) else { return };
-        if object.contains("/boot/") || object.contains("/vdso/") || object.contains("/realmode/") || object.contains("/purgatory/") {
+        if object.contains("/boot/")
+            || object.contains("/vdso/")
+            || object.contains("/realmode/")
+            || object.contains("/purgatory/")
+        {
             return;
         }
         let unit = Unit { object: object.to_owned(), source: source.trim().to_owned() };
@@ -229,7 +234,10 @@ pub fn files_in(patch: &str) -> Vec<String> {
     let by_git = lines.iter().filter_map(|line| line.strip_prefix("diff --git a/")?.split_once(" b/")).map(|(file, _)| file);
     /* A plain patch says it in two lines, of which one may also be a line that is taken away. */
     let plain = lines.windows(2).filter(|two| two[0].starts_with("--- ") && two[1].starts_with("+++ ")).flat_map(|two| {
-        [two[0].strip_prefix("--- a/"), two[1].strip_prefix("+++ b/")].into_iter().flatten().filter_map(|name| name.split('\t').next())
+        [two[0].strip_prefix("--- a/"), two[1].strip_prefix("+++ b/")]
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.split('\t').next())
     });
     by_git.chain(plain).map(ToOwned::to_owned).collect::<BTreeSet<_>>().into_iter().collect()
 }
@@ -313,11 +321,7 @@ impl Changed<'_> {
             let failed = text.lines().filter(|line| line.contains("FAILED") || line.contains("can't find")).collect::<Vec<_>>();
             refuse!(DoesNotApply, "{}", if failed.is_empty() { text.clone() } else { failed.join("; ") });
         }
-        let output = run(Command::new("patch")
-            .args(how)
-            .arg("-i")
-            .arg(stored.path())
-            .current_dir(&tree))?;
+        let output = run(Command::new("patch").args(how).arg("-i").arg(stored.path()).current_dir(&tree))?;
         if !output.status.success() {
             bail!("a change that would apply did not: {}", said(&output));
         }

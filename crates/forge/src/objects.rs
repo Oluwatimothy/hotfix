@@ -133,8 +133,7 @@ pub fn branch(instruction: &Instruction) -> Option<u64> {
         instruction.flow_control(),
         FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch | FlowControl::Call | FlowControl::XbeginXabortXend
     );
-    (near && instruction.op_count() > 0 && instruction.op0_kind() == OpKind::NearBranch64)
-        .then(|| instruction.near_branch64())
+    (near && instruction.op_count() > 0 && instruction.op0_kind() == OpKind::NearBranch64).then(|| instruction.near_branch64())
 }
 
 /// What a relocation points at, told apart from how the object says it.
@@ -263,8 +262,7 @@ impl Object {
         let after = within.partition_point(|&at| self.symbols[at].offset <= offset);
         let symbol = &self.symbols[*within.get(after.checked_sub(1)?)?];
         let end = symbol.offset + symbol.size.max(1);
-        (offset < end || (offset == end && symbol.kind == Kind::Data))
-            .then(|| self.first[&(section, symbol.offset)])
+        (offset < end || (offset == end && symbol.kind == Kind::Data)).then(|| self.first[&(section, symbol.offset)])
     }
 
     /// What an address is of, given where it points. It may point beside what it is of: a loop over a table is made to
@@ -274,7 +272,8 @@ impl Object {
         let only = || {
             let (first, last) = (self.within[section].first()?, self.within[section].last()?);
             let offset = self.symbols[*first].offset;
-            (offset == self.symbols[*last].offset && self.symbols[*first].kind == Kind::Data).then(|| self.first[&(section, offset)])
+            (offset == self.symbols[*last].offset && self.symbols[*first].kind == Kind::Data)
+                .then(|| self.first[&(section, offset)])
         };
         at.or_else(only)
     }
@@ -301,7 +300,9 @@ impl Object {
         let symbol = &self.symbols[reloc.symbol];
         let mut offset = reloc.addend;
         /* A processor counts from the end of the instruction, which the addend makes up for. */
-        if is_relative(reloc.kind) && let Some(code) = code {
+        if is_relative(reloc.kind)
+            && let Some(code) = code
+        {
             let holding = code.holding(reloc.at).context("a relocation is in no instruction")?;
             offset += i64::try_from(holding.next_ip() - reloc.at)?;
         }
@@ -319,7 +320,8 @@ impl Object {
         }
         let from = u64::try_from(offset)?;
         let mut code = Code::read(kept.data.get(usize::try_from(from)?..).context("nothing is set aside there")?, from);
-        let last = code.instructions.iter().position(|(_, instruction)| instruction.flow_control() == FlowControl::UnconditionalBranch);
+        let last =
+            code.instructions.iter().position(|(_, instruction)| instruction.flow_control() == FlowControl::UnconditionalBranch);
         code.instructions.truncate(last.context("what is set aside does not come back")? + 1);
         Ok(Some((from, code)))
     }

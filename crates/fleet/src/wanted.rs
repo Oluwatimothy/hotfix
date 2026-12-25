@@ -100,10 +100,9 @@ impl Wanted {
 
     /// The order that has a machine's kernel be as this says, with the files of the fixes that `has` does not have.
     pub fn order(&self, number: u64, build_id: Option<&str>, has: impl Fn(&str) -> bool) -> Order {
-        let fixes = self.for_kernel(build_id).map(|one| Ordered {
-            id: one.manifest.id.clone(),
-            build_id: one.manifest.kernel.build_id.clone(),
-        });
+        let fixes = self
+            .for_kernel(build_id)
+            .map(|one| Ordered { id: one.manifest.id.clone(), build_id: one.manifest.kernel.build_id.clone() });
         let files = self.for_kernel(build_id).filter(|one| !has(&one.manifest.id)).map(|one| one.file.to_vec());
         Order { number, fixes: fixes.collect(), files: files.collect(), wait: 0 }
     }

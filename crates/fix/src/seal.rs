@@ -68,10 +68,7 @@ impl Trust {
 
     pub(crate) fn check(&self, signed: &[u8], signature: &[u8]) -> Result<()> {
         let signature = Signature::from_slice(signature).context("the signature is not one")?;
-        ensure!(
-            self.0.iter().any(|key| key.verify_strict(signed, &signature).is_ok()),
-            "nobody trusted here signed this fix"
-        );
+        ensure!(self.0.iter().any(|key| key.verify_strict(signed, &signature).is_ok()), "nobody trusted here signed this fix");
         Ok(())
     }
 }

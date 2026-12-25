@@ -7,7 +7,9 @@ use anyhow::{Context, Result};
 use hotfix_fix::Import;
 use iced_x86::FlowControl;
 use object::write::{self, Relocation, SectionId, Symbol, SymbolId, SymbolSection};
-use object::{Architecture, BinaryFormat, Endianness, RelocationFlags, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf};
+use object::{
+    Architecture, BinaryFormat, Endianness, RelocationFlags, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf,
+};
 
 use crate::change::{Change, Fate, Tables, entry_length};
 use crate::kernel::Kernel;
@@ -102,7 +104,13 @@ fn plain(flags: elf::SectionFlags) -> SectionFlags {
 }
 
 impl<'fix> Emitter<'fix> {
-    pub fn new(kernel: &'fix Kernel, change: &'fix Change, imports: &'fix mut Imports, shared: &'fix Shared, number: usize) -> Result<Self> {
+    pub fn new(
+        kernel: &'fix Kernel,
+        change: &'fix Change,
+        imports: &'fix mut Imports,
+        shared: &'fix Shared,
+        number: usize,
+    ) -> Result<Self> {
         Ok(Self {
             kernel,
             change,
@@ -138,7 +146,8 @@ impl<'fix> Emitter<'fix> {
             let size = self.out.symbol(id).size;
             let new = format!("hotfix_new_{}_{}", self.number, pairs.len());
             self.symbol(&new, SymbolKind::Text, Some((section, offset, size)), true);
-            let mut import = |found: &Found, name: String| self.imports.name(&name, Import { address: found.address, moves: true });
+            let mut import =
+                |found: &Found, name: String| self.imports.name(&name, Import { address: found.address, moves: true });
             let old_import = import(&old, format!("{}..old", symbol.name));
             let cold = cold.map(|cold| {
                 let name = import(&cold, format!("{}.cold..old", symbol.name));
@@ -188,7 +197,10 @@ impl<'fix> Emitter<'fix> {
         if !self.evidence.contains_key(&before) && addresses.len() != 1 {
             /* Whoever else in this file uses it says where it is. */
             for function in object.functions() {
-                if object.refers(function)?.contains_key(&before) && self.find(function).is_ok() && self.evidence.contains_key(&before) {
+                if object.refers(function)?.contains_key(&before)
+                    && self.find(function).is_ok()
+                    && self.evidence.contains_key(&before)
+                {
                     break;
                 }
             }
@@ -205,9 +217,8 @@ impl<'fix> Emitter<'fix> {
     }
 
     fn symbol(&mut self, name: &str, kind: SymbolKind, at: Option<(SectionId, u64, u64)>, global: bool) -> SymbolId {
-        let (section, value, size) = at.map_or((SymbolSection::Undefined, 0, 0), |(section, offset, size)| {
-            (SymbolSection::Section(section), offset, size)
-        });
+        let (section, value, size) = at
+            .map_or((SymbolSection::Undefined, 0, 0), |(section, offset, size)| (SymbolSection::Section(section), offset, size));
         self.out.add_symbol(Symbol {
             name: name.as_bytes().to_vec(),
             value,
@@ -269,10 +280,12 @@ impl<'fix> Emitter<'fix> {
         if symbol.kind == Kind::Function {
             let prefix = self.change.prefix(thing);
             let section = self.section(if symbol.name.ends_with(".cold") { ".text.unlikely" } else { ".text" }, from.flags);
-            let mut bytes = from.data[usize::try_from(symbol.offset - prefix)?..usize::try_from(symbol.offset + symbol.size)?].to_vec();
+            let mut bytes =
+                from.data[usize::try_from(symbol.offset - prefix)?..usize::try_from(symbol.offset + symbol.size)?].to_vec();
             /* It may end with a call of something that does not return. The kernel's checker knows that of what it sees
              * the code of or has on its list, and of anything else wants to know what comes after. */
-            let ends_calling = after.code(thing).instructions.last().is_some_and(|(_, last)| last.flow_control() == FlowControl::Call);
+            let ends_calling =
+                after.code(thing).instructions.last().is_some_and(|(_, last)| last.flow_control() == FlowControl::Call);
             if ends_calling {
                 bytes.extend(UD2);
             }
@@ -289,7 +302,8 @@ impl<'fix> Emitter<'fix> {
         } else {
             self.out.append_section_data(section, after.bytes(thing), from.align.max(1))
         };
-        let id = self.symbol(&symbol.name, SymbolKind::Data, Some((section, offset, symbol.size)), self.data_is_new_global(thing));
+        let id =
+            self.symbol(&symbol.name, SymbolKind::Data, Some((section, offset, symbol.size)), self.data_is_new_global(thing));
         self.placed.insert(thing, (id, section, offset));
         Ok(())
     }
@@ -331,7 +345,13 @@ impl<'fix> Emitter<'fix> {
         Ok(())
     }
 
-    fn relocate(&mut self, section: SectionId, offset: u64, kind: elf::RelocationType, (symbol, addend): (SymbolId, i64)) -> Result<()> {
+    fn relocate(
+        &mut self,
+        section: SectionId,
+        offset: u64,
+        kind: elf::RelocationType,
+        (symbol, addend): (SymbolId, i64),
+    ) -> Result<()> {
         let flags = RelocationFlags::Elf { r_type: kind };
         Ok(self.out.add_relocation(section, Relocation { offset, symbol, addend, flags })?)
     }
@@ -449,7 +469,11 @@ impl<'fix> Emitter<'fix> {
             refuse!(Unknown, "{} is needed and was not brought", symbol.name);
         };
         let import = self.locate(before)?;
-        let old = if symbol.kind == Kind::Function { format!("{}..old", symbol.name) } else { self.change.before.symbols[before].name.clone() };
+        let old = if symbol.kind == Kind::Function {
+            format!("{}..old", symbol.name)
+        } else {
+            self.change.before.symbols[before].name.clone()
+        };
         Ok((self.import(&old, import), addend))
     }
 }

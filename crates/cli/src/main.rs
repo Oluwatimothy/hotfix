@@ -136,8 +136,12 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Key => keys::make(),
         Command::Forge(args) => forge::forge(&args),
         Command::Show { file } => forge::show(&file),
-        Command::Roll { wanted, soak, wake, unrehearsed, undo_all } => fleet::roll(&wanted, undo_all, &manner(soak, wake, unrehearsed)),
-        Command::Serve { wanted, listen, soak, wake, unrehearsed } => serve::serve(&wanted, listen, manner(soak, wake, unrehearsed)),
+        Command::Roll { wanted, soak, wake, unrehearsed, undo_all } => {
+            fleet::roll(&wanted, undo_all, &manner(soak, wake, unrehearsed))
+        }
+        Command::Serve { wanted, listen, soak, wake, unrehearsed } => {
+            serve::serve(&wanted, listen, manner(soak, wake, unrehearsed))
+        }
         Command::Rehearse { wanted, on, soak } => fleet::rehearse(&wanted, &on, Duration::from_millis(soak)),
         Command::Bake { wanted, points, soak } => fleet::bake(&wanted, &points, Duration::from_millis(soak)),
         Command::Status { wanted } => fleet::status(&wanted),

@@ -175,7 +175,8 @@ impl Fleet {
     pub async fn roll(&self, machines: Vec<Machine>, wanted: &Wanted, how: &Manner, says: &mpsc::Sender<Said>) -> Result<Rolled> {
         let mut rolled = Rolled::default();
         let (awake, asleep) = machines.into_iter().partition::<Vec<_>, _>(|machine| machine.phase == Phase::Running);
-        let (awake, asleep) = tokio::join!(self.see_all(awake, wanted, Go::Meet, None), self.see_all(asleep, wanted, Go::Look, None));
+        let (awake, asleep) =
+            tokio::join!(self.see_all(awake, wanted, Go::Meet, None), self.see_all(asleep, wanted, Go::Look, None));
         let mut to_change = |seen: Vec<Seen>| {
             let (done, left) = seen.into_iter().partition::<Vec<_>, _>(|seen| !matches!(seen.standing, Standing::Not(_)));
             done.iter().for_each(|seen| rolled.count(&seen.standing));

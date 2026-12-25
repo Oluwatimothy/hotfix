@@ -131,7 +131,9 @@ impl Forge {
 
     /// What there is to say of any file for this kernel, whatever is in it.
     fn manifest(&self, id: String, name: &str, patches: &[Patch]) -> Result<Manifest> {
-        let edge = |name: &str| self.kernel.global(name).map(|symbol| symbol.address).with_context(|| format!("the kernel has no {name}"));
+        let edge = |name: &str| {
+            self.kernel.global(name).map(|symbol| symbol.address).with_context(|| format!("the kernel has no {name}"))
+        };
         let (text, end) = (edge("_text")?, edge("_etext")?);
         let nothing = Module { part: part_of(&[]), imports: BTreeMap::new() };
         Ok(Manifest {
@@ -276,7 +278,8 @@ impl Forge {
         fs::create_dir(&out)?;
         let mut changes = Vec::new();
         /* One file for each that was changed tells most of what there is to refuse, long before all of them would. */
-        let first = changed.files().iter().filter_map(|file| self.tree.units_of(file).into_iter().next()).collect::<BTreeSet<_>>();
+        let first =
+            changed.files().iter().filter_map(|file| self.tree.units_of(file).into_iter().next()).collect::<BTreeSet<_>>();
         let rest = units.difference(&first).cloned().collect();
         for units in [first, rest] {
             self.keep(&units)?;
@@ -371,7 +374,10 @@ impl Changes {
                 /* Nobody brings it and it compiles, so the kernel has it, for one file alone until now. */
                 let mut there = kernel.all(&name);
                 let (Some(symbol), None) = (there.next(), there.next()) else {
-                    refuse!(NotTheRunningCode, "the changed code uses {name}, which this kernel does not have, or has more than one of");
+                    refuse!(
+                        NotTheRunningCode,
+                        "the changed code uses {name}, which this kernel does not have, or has more than one of"
+                    );
                 };
                 shared.opened.insert(name, Import { address: symbol.address, moves: !symbol.absolute });
             }
