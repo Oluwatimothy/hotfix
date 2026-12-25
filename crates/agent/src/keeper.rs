@@ -3,32 +3,58 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use hotfix_fix::{Fix, Kernel, Trust};
 use prost::Message;
 
-use crate::proto::{self, Order, Probe, Report};
-use crate::{Config, SPEAKS, engine, kernel, unpack};
+use crate::proto::{self, Order, Probe, Report, Trial};
+use crate::{Config, ORDERED, SPEAKS, engine, kernel, unpack};
 
-const PROBE_MOST: Duration = Duration::from_secs(5);
+/// The longest that the tests of all fixes may take together.
+const PROBES_MOST: Duration = Duration::from_secs(5);
+/// How long the engine tries for, unless an order says otherwise.
 const WAIT: Duration = Duration::from_secs(1);
+/// How long a change is on trial for. A machine that goes down within that time comes back without the fixes.
+const TRIAL: Duration = Duration::from_secs(60);
+
+/// How many things are done at a time, where there are many.
+const AT_ONCE: usize = 16;
+
+const ORDER_FILE: &str = "order";
+const TRIAL_FILE: &str = "trial";
 
 pub struct Keeper {
     /// Where the order and the fixes are kept, so that a machine which starts anew needs nobody to tell it again.
     place: PathBuf,
+    /// Where an order that was given while the machine did not run is found.
+    ordered: PathBuf,
     kernel: Kernel,
     boot: String,
     trust: Trust,
     order: Order,
     fixes: BTreeMap<String, Fix>,
     probed: BTreeMap<String, Probe>,
+    /// Whether the kernel has changed since the fixes' tests were run.
+    unprobed: bool,
     trouble: String,
+    /// The files that came with the order, by the ids of their fixes, until they are on the disk and the order too.
+    unsaved: Option<Vec<(String, Vec<u8>)>>,
+    /// Whether the order that lay ready was taken, and is of no use there once it is on the disk.
+    laid_ready: bool,
+    unkept: String,
+    harm: String,
+    /// Whether the machine went down on the order there is, so that it is not carried out again.
+    fell: bool,
+    trial: Option<(Instant, Trial)>,
+    /// Whether the order has been through its trial, on this kernel.
+    proven: bool,
 }
 
 impl Keeper {
@@ -37,27 +63,36 @@ impl Keeper {
     /// When the running kernel does not say which one it is.
     pub fn new(place: &Path) -> Result<Self> {
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_owned();
-        Ok(Self::on(place, kernel::running()?, boot))
+        Ok(Self::on(place, Path::new(ORDERED), kernel::running()?, boot))
     }
 
-    fn on(place: &Path, kernel: Kernel, boot: String) -> Self {
+    fn on(place: &Path, ordered: &Path, kernel: Kernel, boot: String) -> Self {
         Self {
             place: place.to_owned(),
+            ordered: ordered.to_owned(),
             kernel,
             boot,
             trust: Trust::default(),
             order: Order::default(),
             fixes: BTreeMap::new(),
             probed: BTreeMap::new(),
+            unprobed: true,
             trouble: String::new(),
+            unsaved: None,
+            laid_ready: false,
+            unkept: String::new(),
+            harm: String::new(),
+            fell: false,
+            trial: None,
+            proven: false,
         }
     }
 
-    /// Takes a configuration, and the order that is in it or else the one kept from before.
+    /// Takes a configuration, and then the last order there is.
     ///
     /// # Errors
     ///
-    /// When it cannot be read.
+    /// When it cannot be read, or the order that lies ready is none.
     pub fn configure(&mut self, config: &str) -> Result<()> {
         let config: Config = match config {
             "" | "null" => Config::default(),
@@ -65,16 +100,14 @@ impl Keeper {
         };
         self.trust = Trust::read(config.trust.iter().map(String::as_str))?;
         /* A key that is no longer trusted vouches for nothing: what is kept is opened again. */
+        self.save();
         self.fixes.clear();
         self.remember();
-        if let Some(order) = config.order()? {
-            self.take(order)?;
-        }
-        Ok(())
+        self.take_ordered()
     }
 
     fn remember(&mut self) {
-        let kept = fs::read(self.place.join("order")).ok().and_then(|bytes| Order::decode(&*bytes).ok());
+        let kept = fs::read(self.place.join(ORDER_FILE)).ok().and_then(|bytes| Order::decode(&*bytes).ok());
         if let Some(order) = kept.filter(|order| order.number > self.order.number) {
             self.order = order;
         }
@@ -89,12 +122,53 @@ impl Keeper {
                 Err(error) => println!("{} is not used: {error:#}", file.display()),
             }
         }
+        self.recall();
+    }
+
+    /// Finds out how the order has gone so far, which may have been before the machine started anew.
+    fn recall(&mut self) {
+        let trial = fs::read(self.place.join(TRIAL_FILE)).ok().and_then(|bytes| Trial::decode(&*bytes).ok());
+        let of_this = |trial: &Trial| trial.order == self.order.number && trial.build_id == self.kernel.build_id;
+        let Some(trial) = trial.filter(|trial| self.trial.is_none() && of_this(trial)) else { return };
+        if trial.over && trial.harm.is_empty() {
+            self.proven = true;
+        } else if trial.over {
+            /* A kernel that started since has done nothing wrong yet, and is tried again. */
+            if trial.boot == self.boot {
+                self.harm = trial.harm;
+            }
+        } else if trial.boot == self.boot {
+            self.trial = Some((Instant::now(), trial));
+        } else {
+            self.fell = true;
+            self.harm = format!("the machine went down within {TRIAL:?} of being changed, and is up again without the change");
+        }
     }
 
     /// The ids of the ordered fixes that are for this kernel.
     fn wanted(&self) -> Vec<String> {
         let mine = self.order.fixes.iter().filter(|fix| fix.build_id == self.kernel.build_id);
         mine.map(|fix| fix.id.clone()).collect()
+    }
+
+    /// Takes the order that was given while the machine did not run, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Keeper::take`]. It stays where it is then.
+    pub fn take_ordered(&mut self) -> Result<()> {
+        let bytes = match fs::read(&self.ordered) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            bytes => bytes.with_context(|| self.ordered.display().to_string())?,
+        };
+        let order = Order::decode(&*bytes).context("the order that lies ready is not understood")?;
+        if order.number < self.order.number {
+            let _ = fs::remove_file(&self.ordered);
+            return Ok(());
+        }
+        self.take(order)?;
+        self.laid_ready = true;
+        Ok(())
     }
 
     /// Takes an order, unless it is older than the one there is.
@@ -106,29 +180,56 @@ impl Keeper {
         if order.number < self.order.number {
             return Ok(());
         }
-        let mut brought = Vec::new();
-        for file in unpack(&std::mem::take(&mut order.files))? {
-            let fix = Fix::open(&file, &self.trust)?;
+        let files = unpack(&std::mem::take(&mut order.files))?;
+        let fixes = at_once(&files, |file| Fix::open(file, &self.trust))?;
+        let is_new = order.number > self.order.number;
+        self.order = order;
+        if is_new {
+            (self.trial, self.proven, self.fell) = (None, false, false);
+            self.harm.clear();
+            /* It may have been carried out before, and have brought the machine down before it was on the disk. */
+            self.recall();
+        }
+        /* What is no longer wanted goes, from here as from the disk: whoever wants it again has to bring it again. */
+        let wanted = self.wanted();
+        self.fixes.retain(|id, _| wanted.contains(id));
+        let unsaved = self.unsaved.get_or_insert_default();
+        unsaved.retain(|(id, _)| wanted.contains(id));
+        for (file, fix) in files.into_iter().zip(fixes) {
             if fix.manifest.kernel == self.kernel {
-                brought.push((file, fix));
+                unsaved.push((fix.manifest.id.clone(), file));
+                self.fixes.insert(fix.manifest.id.clone(), fix);
             }
         }
-        self.order = order;
-        let kept = brought.iter().try_for_each(|(file, fix)| self.keep(&format!("{}.hotfix", fix.manifest.id), file));
-        for (_, fix) in brought {
-            self.fixes.insert(fix.manifest.id.clone(), fix);
-        }
-        if let Err(error) = kept.and_then(|()| self.keep("order", &self.order.encode_to_vec())) {
-            /* The kernel can be fixed all the same. Only the next one that starts will have to be told. */
-            println!("the order cannot be kept in {}: {error:#}", self.place.display());
-        }
-        self.tidy();
         Ok(())
     }
 
+    /// Puts the order on the disk, if it is not there yet. Whoever waits for the kernel to be changed need not wait for
+    /// this: a machine that goes down before it is done starts with the order before, and is told again.
+    pub fn save(&mut self) {
+        let Some(files) = self.unsaved.take() else { return };
+        let named = files.iter().map(|(id, file)| (format!("{id}.hotfix"), &**file)).collect::<Vec<_>>();
+        let named = named.iter().map(|(name, file)| (&**name, *file)).collect::<Vec<_>>();
+        /* The order comes after the files that it takes, so that it is never there without them. */
+        let kept = self.keep(&named).and_then(|()| self.keep(&[(ORDER_FILE, &self.order.encode_to_vec())]));
+        self.unkept = match kept {
+            Ok(()) => {
+                self.tidy(&self.wanted());
+                if std::mem::take(&mut self.laid_ready) {
+                    let _ = fs::remove_file(&self.ordered);
+                }
+                String::new()
+            }
+            /* The kernel is fixed all the same. Only the next one that starts will have to be told. */
+            Err(error) => format!("the order cannot be kept in {}: {error:#}", self.place.display()),
+        };
+        if !self.unkept.is_empty() {
+            println!("{}", self.unkept);
+        }
+    }
+
     /// Takes the files of fixes that are no longer ordered off the machine's disk.
-    fn tidy(&self) {
-        let wanted = self.wanted();
+    fn tidy(&self, wanted: &[String]) {
         for entry in fs::read_dir(&self.place).into_iter().flatten().flatten() {
             let path = entry.path();
             let is_fix = path.extension().is_some_and(|extension| extension == "hotfix");
@@ -138,22 +239,90 @@ impl Keeper {
         }
     }
 
-    /// Writes a file so that it is there whole or not at all, whenever the machine stops.
-    fn keep(&self, name: &str, bytes: &[u8]) -> Result<()> {
+    /// Writes files so that each is there whole or not at all, whenever the machine stops.
+    fn keep(&self, files: &[(&str, &[u8])]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
         fs::create_dir_all(&self.place)?;
-        let (new, file) = (self.place.join(format!(".{name}.new")), self.place.join(name));
-        let mut writing = fs::File::create(&new)?;
-        writing.write_all(bytes)?;
-        writing.sync_all()?;
-        fs::rename(new, file)?;
+        let new = |name: &str| self.place.join(format!(".{name}.new"));
+        at_once(files, |(name, bytes)| {
+            let mut file = fs::File::create(new(name))?;
+            file.write_all(bytes)?;
+            Ok(file.sync_all()?)
+        })?;
+        files.iter().try_for_each(|(name, _)| fs::rename(new(name), self.place.join(name)))?;
         fs::File::open(&self.place)?.sync_all()?;
         Ok(())
     }
 
-    /// Whether the order is not carried out, though all that it takes is here.
+    /// From here on, whatever goes wrong is taken for the order's doing. That is on the disk before the kernel changes.
+    fn begin_trial(&mut self) {
+        let trial = Trial {
+            order: self.order.number,
+            build_id: self.kernel.build_id.clone(),
+            boot: self.boot.clone(),
+            before: Some(kernel::health()),
+            over: self.proven,
+            harm: String::new(),
+        };
+        self.write_trial(&trial);
+        self.trial = Some((Instant::now(), trial));
+    }
+
+    fn end_trial(&mut self, well: bool) {
+        let trial = self.trial.take();
+        self.proven = well;
+        match trial {
+            Some((_, trial)) if well || !self.harm.is_empty() => {
+                self.write_trial(&Trial { over: true, harm: self.harm.clone(), ..trial });
+            }
+            _ => {
+                let _ = fs::remove_file(self.place.join(TRIAL_FILE));
+            }
+        }
+    }
+
+    fn write_trial(&self, trial: &Trial) {
+        if let Err(error) = self.keep(&[(TRIAL_FILE, &trial.encode_to_vec())]) {
+            println!("if the machine goes down now, nobody will know why: {error:#}");
+        }
+    }
+
+    /// Looks whether a change that is on trial has done harm.
+    pub fn watch(&mut self) {
+        let Some((begun, trial)) = &self.trial else { return };
+        let over = begun.elapsed() >= TRIAL;
+        if let Some(harm) = kernel::harm(&trial.before.unwrap_or_default(), &kernel::health())
+            && self.harm.is_empty()
+        {
+            self.harm = format!("{harm} after it was changed");
+            println!("order {}: {}", self.order.number, self.harm);
+        }
+        if over {
+            self.end_trial(self.harm.is_empty());
+        }
+    }
+
+    /// The machine is about to stop, which is not the same as to go down.
+    pub fn leave(&mut self) {
+        self.save();
+        self.watch();
+        if self.trial.is_some() {
+            self.end_trial(self.proven);
+        }
+    }
+
+    /// Whether there is something to come back to: a change on trial, or an order not carried out.
     #[must_use]
-    pub fn unsettled(&self) -> bool {
-        !self.trouble.is_empty()
+    pub fn is_busy(&self) -> bool {
+        self.trial.is_some() || self.is_unsettled()
+    }
+
+    /// Whether the order is not carried out, though it may be another time.
+    #[must_use]
+    pub fn is_unsettled(&self) -> bool {
+        !self.trouble.is_empty() && !self.fell
     }
 
     /// Has the kernel run what the order says and nothing else, trying for as long as the order allows or `most`.
@@ -163,15 +332,10 @@ impl Keeper {
             ms => Duration::from_millis(ms.into()),
         };
         self.trouble = match self.make_up(wait.min(most)) {
-            Ok(changed) => {
-                if changed {
-                    self.probe();
-                }
-                String::new()
-            }
+            Ok(()) => String::new(),
             Err(error) => format!("{error:#}"),
         };
-        if self.unsettled() {
+        if !self.trouble.is_empty() {
             println!("order {} is not carried out: {}", self.order.number, self.trouble);
         }
     }
@@ -180,65 +344,108 @@ impl Keeper {
         self.wanted().into_iter().filter(|id| !self.fixes.contains_key(id)).collect()
     }
 
-    /// Whether anything had to change.
-    fn make_up(&mut self, wait: Duration) -> Result<bool> {
+    fn make_up(&mut self, wait: Duration) -> Result<()> {
+        if self.fell {
+            bail!("{}", self.harm);
+        }
         let lacks = self.lacks();
         if !lacks.is_empty() {
             bail!("the machine does not have {}", lacks.join(", "));
         }
         let wanted = self.wanted();
-        let state = engine::look()?.unwrap_or_default();
+        let there = engine::look()?;
+        let other = there.as_ref().map(|state| state.engine).filter(|engine| *engine != engine::OURS);
+        let state = there.unwrap_or_default();
         let on = |id: &str| state.fixes.iter().any(|fix| fix.id == id && fix.on);
         let off = state.fixes.iter().filter(|fix| fix.on && !wanted.contains(&fix.id)).map(|fix| &*fix.id).collect::<Vec<_>>();
         let new = wanted.iter().filter(|id| !on(id)).map(|id| &**id).collect::<Vec<_>>();
         if new.is_empty() && off.is_empty() {
-            lost(&state)?;
-            return Ok(false);
+            return lost(&state);
         }
-        for id in &new {
-            if !state.fixes.iter().any(|fix| fix.id == *id) {
-                self.load(id)?;
+        /* To take a fix back is no trial: a machine that goes down has none when it comes back. */
+        if !new.is_empty() {
+            self.begin_trial();
+        }
+        let changed = self.change(&new, &off, &state, other, wait);
+        if changed.is_err() && self.trial.is_some() {
+            self.end_trial(self.proven);
+        }
+        self.unprobed |= changed.is_ok();
+        changed
+    }
+
+    fn change(&self, new: &[&str], off: &[&str], state: &engine::State, other: Option<u32>, wait: Duration) -> Result<()> {
+        let text = kernel::text()?;
+        let mut loads = Vec::new();
+        for id in new.iter().filter(|id| !state.fixes.iter().any(|fix| fix.id == **id)) {
+            if let Some(other) = other {
+                bail!("its kernel has engine {other} until it starts again, and this is for engine {}", engine::OURS);
             }
+            let fix = self.fixes.get(*id).with_context(|| format!("the machine does not have {id}"))?;
+            loads.push((fix, text.wrapping_sub(fix.manifest.text)));
         }
-        let state = engine::switch(&new, &off, wait)?;
+        if let Some((fix, slide)) = loads.first()
+            && !engine::there()
+        {
+            kernel::load(&fix.manifest.engine, fix.engine.clone(), *slide).context("the engine")?;
+        }
+        at_once(&loads, |(fix, slide)| {
+            kernel::load(&fix.manifest.code, fix.code.clone(), *slide).with_context(|| fix.manifest.name.clone())
+        })?;
+        let state = engine::switch(new, off, wait)?;
         let last = state.last.clone().unwrap_or_default();
         if last.result != 0 {
             let inside = if last.inside.is_empty() { String::new() } else { format!(": {}", last.inside.join(", ")) };
             bail!("nothing was changed, as {}{inside}", last.why);
         }
-        lost(&state)?;
         println!(
             "order {}: on {new:?}, off {off:?}, the processors stood still for {:?}, {} of {} tasks were kept for {:?}",
             self.order.number, last.stopped, last.kept, last.tasks, last.kept_for
         );
-        Ok(true)
+        lost(&state)
     }
 
-    fn load(&self, id: &str) -> Result<()> {
-        let fix = self.fixes.get(id).with_context(|| format!("the machine does not have {id}"))?;
-        let slide = kernel::text()?.wrapping_sub(fix.manifest.text);
-        if !engine::there() {
-            kernel::load(&fix.manifest.engine, fix.engine.clone(), slide).context("the engine")?;
-        }
-        kernel::load(&fix.manifest.code, fix.code.clone(), slide).with_context(|| fix.manifest.name.clone())
-    }
-
-    /// Runs the test each fix brings, on the kernel as it is now.
+    /// Runs the test that each fix brings, on the kernel as it is now, if it has changed since they were run last.
     pub fn probe(&mut self) {
-        self.probed.clear();
+        if !std::mem::take(&mut self.unprobed) {
+            return;
+        }
+        let mut running = Vec::new();
         for (id, fix) in &self.fixes {
             let Some(program) = &fix.probe else { continue };
-            let said = run(&self.place, id, program).unwrap_or_else(|error| {
-                println!("the test of {id} cannot be run: {error:#}");
-                Probe::Unknown
+            match start(&self.place, id, program) {
+                Ok(child) => running.push((id.clone(), child)),
+                Err(error) => {
+                    println!("the test of {id} cannot be run: {error:#}");
+                    self.probed.insert(id.clone(), Probe::Unknown);
+                }
+            }
+        }
+        let begun = Instant::now();
+        while !running.is_empty() {
+            let late = begun.elapsed() > PROBES_MOST;
+            running.retain_mut(|(id, child)| {
+                let said = match child.try_wait() {
+                    Ok(None) if !late => return true,
+                    Ok(Some(status)) if status.code() == Some(0) => Probe::Fixed,
+                    Ok(Some(status)) if status.code() == Some(1) => Probe::Vulnerable,
+                    _ => Probe::Unknown,
+                };
+                if late {
+                    let _ = child.kill().and_then(|()| child.wait());
+                }
+                self.probed.insert(std::mem::take(id), said);
+                false
             });
-            self.probed.insert(id.clone(), said);
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
     /// How things are, as the kernel shows them now.
     #[must_use]
-    pub fn report(&self) -> Report {
+    pub fn report(&mut self) -> Report {
+        self.save();
+        self.watch();
         let (state, mut trouble) = match engine::look() {
             Ok(state) => (state.unwrap_or_default(), self.trouble.clone()),
             Err(error) => (engine::State::default(), format!("{error:#}")),
@@ -277,11 +484,39 @@ impl Keeper {
                 kept_ns: nanoseconds(last.kept_for),
                 inside: last.inside,
             }),
-            speaks: SPEAKS,
             boot: self.boot.clone(),
-            tainted: fs::read_to_string("/proc/sys/kernel/tainted").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0),
+            harm: self.harm.clone(),
+            speaks: SPEAKS,
+            unkept: self.unkept.clone(),
         }
     }
+}
+
+/// Does the same with each of `items`, many at a time, and stops at the first that fails.
+fn at_once<Item: Sync, Done: Send>(items: &[Item], work: impl Fn(&Item) -> Result<Done> + Sync) -> Result<Vec<Done>> {
+    let next = AtomicUsize::new(0);
+    let some = || {
+        let mut done = Vec::new();
+        while let Some((at, item)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|at| Some((at, items.get(at)?))) {
+            let one = work(item).inspect_err(|_| next.store(items.len(), Ordering::Relaxed))?;
+            done.push((at, one));
+        }
+        anyhow::Ok(done)
+    };
+    let mut done = std::thread::scope(|scope| {
+        let at_work = (1..AT_ONCE.min(items.len())).map(|_| scope.spawn(some)).collect::<Vec<_>>();
+        let mut done = some();
+        for one in at_work {
+            let one = one.join().unwrap_or_else(|_| bail!("a thread of the agent failed"));
+            done = done.and_then(|mut done| {
+                done.extend(one?);
+                Ok(done)
+            });
+        }
+        done
+    })?;
+    done.sort_unstable_by_key(|(at, _)| *at);
+    Ok(done.into_iter().map(|(_, one)| one).collect())
 }
 
 fn nanoseconds(time: Duration) -> u64 {
@@ -297,30 +532,15 @@ fn lost(state: &engine::State) -> Result<()> {
     Ok(())
 }
 
-/// Runs a fix's test: 0 is a kernel that has the fix, 1 is one that needs it.
-fn run(place: &Path, id: &str, program: &[u8]) -> Result<Probe> {
+/// Starts a fix's test: it ends with 0 on a kernel that has the fix, and with 1 on one that needs it.
+fn start(place: &Path, id: &str, program: &[u8]) -> Result<Child> {
     fs::create_dir_all(place)?;
     let file = place.join(format!(".{id}.test"));
     fs::write(&file, program)?;
     fs::set_permissions(&file, fs::Permissions::from_mode(0o700))?;
     let child = Command::new(&file).env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let _ = fs::remove_file(&file);
-    let (mut child, begun) = (child?, Instant::now());
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(match status.code() {
-                Some(0) => Probe::Fixed,
-                Some(1) => Probe::Vulnerable,
-                _ => Probe::Unknown,
-            });
-        }
-        if begun.elapsed() > PROBE_MOST {
-            child.kill()?;
-            child.wait()?;
-            return Ok(Probe::Unknown);
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    Ok(child?)
 }
 
 #[cfg(test)]
@@ -358,6 +578,16 @@ mod tests {
         Order { number, fixes, files: zstd::encode_all(&raw[..], 3).unwrap_or_default(), wait: 0 }
     }
 
+    fn on(place: &tempfile::TempDir, kernel: Kernel, boot: String) -> Keeper {
+        Keeper::on(&place.path().join("kept"), &place.path().join("ordered"), kernel, boot)
+    }
+
+    fn told(keeper: &mut Keeper, order: Order) -> Result<()> {
+        keeper.take(order)?;
+        keeper.save();
+        Ok(())
+    }
+
     fn config(key: &Key) -> String {
         format!(r#"{{"trust":["{}"]}}"#, key.public())
     }
@@ -365,43 +595,158 @@ mod tests {
     #[test]
     fn keeps_what_it_was_ordered_over_a_restart() -> Result<()> {
         let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
-        let mut keeper = Keeper::on(place.path(), kernel("aa"), String::new());
+        let mut keeper = on(&place, kernel("aa"), String::new());
         keeper.configure(&config(&key))?;
-        keeper.take(order(5, &[("hf_1", "aa"), ("hf_2", "bb")], vec![fix("hf_1", "aa", &key)?, fix("hf_2", "bb", &key)?]))?;
+        told(&mut keeper, order(5, &[("hf_1", "aa"), ("hf_2", "bb")], vec![fix("hf_1", "aa", &key)?, fix("hf_2", "bb", &key)?]))?;
         assert_eq!((keeper.wanted(), keeper.lacks()), (vec!["hf_1".to_owned()], vec![]), "hf_2 is for another kernel");
 
-        let mut again = Keeper::on(place.path(), kernel("aa"), String::new());
+        let mut again = on(&place, kernel("aa"), String::new());
         again.configure(&config(&key))?;
         assert_eq!((again.order.number, again.lacks()), (5, vec![]));
 
-        let mut newer = Keeper::on(place.path(), kernel("bb"), String::new());
+        let mut newer = on(&place, kernel("bb"), String::new());
         newer.configure(&config(&key))?;
         assert_eq!(newer.lacks(), ["hf_2"], "a machine that started with another kernel needs that one's fix");
         Ok(())
     }
 
     #[test]
-    fn keeps_no_files_of_what_is_no_longer_ordered() -> Result<()> {
+    fn what_is_no_longer_ordered_has_to_be_brought_again() -> Result<()> {
         let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
-        let there = |id: &str| place.path().join(format!("{id}.hotfix")).exists();
-        let mut keeper = Keeper::on(place.path(), kernel("aa"), String::new());
+        let there = |id: &str| place.path().join(format!("kept/{id}.hotfix")).exists();
+        let mut keeper = on(&place, kernel("aa"), String::new());
+        assert!(!there("hf_1"));
         keeper.configure(&config(&key))?;
-        keeper.take(order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
         assert!(there("hf_1"));
-        keeper.take(order(6, &[("hf_2", "aa")], vec![fix("hf_2", "aa", &key)?]))?;
+        told(&mut keeper, order(6, &[("hf_2", "aa")], vec![fix("hf_2", "aa", &key)?]))?;
         assert!(there("hf_2") && !there("hf_1"));
-        keeper.take(order(7, &[("hf_1", "aa")], vec![]))?;
-        assert!(keeper.lacks().is_empty(), "it has it in its memory for as long as it runs");
+        told(&mut keeper, order(7, &[("hf_1", "aa")], vec![]))?;
+        assert_eq!(keeper.lacks(), ["hf_1"], "one that starts again would not have it either");
+        told(&mut keeper, order(8, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        assert!(keeper.lacks().is_empty() && there("hf_1"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_that_cannot_be_kept_leaves_the_last_one_whole() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let mut keeper = on(&place, kernel("aa"), String::new());
+        keeper.configure(&config(&key))?;
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        assert!(keeper.unkept.is_empty());
+        /* In the way of the file that is written first. */
+        fs::create_dir(place.path().join("kept/.hf_2.hotfix.new"))?;
+        told(&mut keeper, order(6, &[("hf_2", "aa")], vec![fix("hf_2", "aa", &key)?]))?;
+        assert!(!keeper.unkept.is_empty() && keeper.lacks().is_empty(), "it has it for as long as it runs, and says so");
+        let mut again = on(&place, kernel("aa"), String::new());
+        again.configure(&config(&key))?;
+        assert_eq!((again.order.number, again.lacks()), (5, vec![]));
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_lies_ready_until_it_is_taken() -> Result<()> {
+        let (place, key, other) = (tempfile::tempdir()?, Key::from_bytes([1; 32]), Key::from_bytes([2; 32]));
+        let ready = place.path().join("ordered");
+        let mut keeper = on(&place, kernel("aa"), String::new());
+        keeper.configure(&config(&key))?;
+        fs::write(&ready, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &other)?]).encode_to_vec())?;
+        assert!(keeper.take_ordered().is_err() && ready.exists(), "who signed it is not trusted yet");
+        keeper.configure(&config(&other))?;
+        assert!(keeper.lacks().is_empty() && ready.exists(), "it is not on the disk yet");
+        keeper.save();
+        assert_eq!((keeper.order.number, ready.exists()), (5, false));
+        fs::write(&ready, order(4, &[], vec![]).encode_to_vec())?;
+        keeper.take_ordered()?;
+        keeper.save();
+        assert_eq!((keeper.order.number, ready.exists()), (5, false), "an older one is of no use to anybody");
+        let mut again = on(&place, kernel("aa"), String::new());
+        again.configure(&config(&other))?;
+        assert_eq!((again.order.number, again.lacks()), (5, vec![]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_machine_that_went_down_before_its_order_was_kept_does_without_too() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let laid = order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]).encode_to_vec();
+        fs::write(place.path().join("ordered"), laid)?;
+        let mut keeper = on(&place, kernel("aa"), "1".into());
+        keeper.configure(&config(&key))?;
+        keeper.begin_trial();
+        assert!(!place.path().join("kept/order").exists());
+        /* As it starts, virtax puts the same order there again. */
+        let mut again = on(&place, kernel("aa"), "2".into());
+        again.configure(&config(&key))?;
+        assert!(again.fell && again.order.number == 5);
+        again.take(order(6, &[("hf_1", "aa")], vec![]))?;
+        assert!(!again.fell && again.harm.is_empty() && again.lacks().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_machine_that_went_down_does_without() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let boot = |kernel_id: &str, boot: &str| -> Result<Keeper> {
+            let mut keeper = on(&place, kernel(kernel_id), boot.into());
+            keeper.configure(&config(&key))?;
+            Ok(keeper)
+        };
+        let mut keeper = boot("aa", "1")?;
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        keeper.begin_trial();
+        assert!(!boot("aa", "1")?.fell, "only the agent went down");
+        assert!(!boot("bb", "2")?.fell, "it was another kernel");
+        let mut keeper = boot("aa", "2")?;
+        keeper.settle(Duration::ZERO);
+        assert!(keeper.fell && !keeper.harm.is_empty() && !keeper.trouble.is_empty() && !keeper.is_unsettled());
+        assert!(boot("aa", "3")?.fell, "and it stays so");
+        told(&mut keeper, order(6, &[("hf_1", "aa")], vec![]))?;
+        assert!(!keeper.fell && keeper.harm.is_empty(), "until there is another order");
+
+        keeper.begin_trial();
+        keeper.leave();
+        assert!(!boot("aa", "4")?.fell, "it was stopped, which is no harm");
+        keeper.begin_trial();
+        keeper.end_trial(true);
+        let mut keeper = boot("aa", "5")?;
+        assert!(keeper.proven);
+        keeper.begin_trial();
+        assert!(!boot("aa", "6")?.fell, "it had run on well for long enough before");
+        Ok(())
+    }
+
+    #[test]
+    fn harm_is_remembered_for_as_long_as_the_kernel_runs() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let boot = |boot: &str| -> Result<Keeper> {
+            let mut keeper = on(&place, kernel("aa"), boot.into());
+            keeper.configure(&config(&key))?;
+            Ok(keeper)
+        };
+        let mut keeper = boot("1")?;
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        keeper.begin_trial();
+        keeper.harm = "it warned".into();
+        keeper.end_trial(false);
+        assert_eq!(boot("1")?.harm, "it warned", "though the agent started anew");
+        let again = boot("2")?;
+        assert!(again.harm.is_empty() && !again.fell && !again.proven, "a new kernel is on trial once more");
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![]))?;
+        assert!(!keeper.harm.is_empty(), "the same order again excuses nothing");
+        told(&mut keeper, order(6, &[], vec![]))?;
+        assert!(keeper.harm.is_empty() && boot("1")?.harm.is_empty());
         Ok(())
     }
 
     #[test]
     fn an_older_order_changes_nothing() -> Result<()> {
         let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
-        let mut keeper = Keeper::on(place.path(), kernel("aa"), String::new());
+        let mut keeper = on(&place, kernel("aa"), String::new());
         keeper.configure(&config(&key))?;
-        keeper.take(order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
-        keeper.take(order(4, &[], vec![]))?;
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        told(&mut keeper, order(4, &[], vec![]))?;
         assert_eq!((keeper.order.number, keeper.wanted().len()), (5, 1));
         Ok(())
     }
@@ -409,12 +754,12 @@ mod tests {
     #[test]
     fn a_fix_of_somebody_else_changes_nothing() -> Result<()> {
         let (place, key, other) = (tempfile::tempdir()?, Key::from_bytes([1; 32]), Key::from_bytes([2; 32]));
-        let mut keeper = Keeper::on(place.path(), kernel("aa"), String::new());
+        let mut keeper = on(&place, kernel("aa"), String::new());
         keeper.configure(&config(&key))?;
         assert!(keeper.take(order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &other)?])).is_err());
         assert_eq!(keeper.order.number, 0);
 
-        keeper.take(order(6, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        told(&mut keeper, order(6, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
         keeper.configure(&config(&other))?;
         assert_eq!(keeper.lacks(), ["hf_1"], "who signed it is trusted no longer");
         Ok(())

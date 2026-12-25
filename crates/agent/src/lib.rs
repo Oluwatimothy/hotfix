@@ -7,10 +7,8 @@ pub mod keeper;
 #[cfg(feature = "service")]
 pub mod kernel;
 
+#[cfg(feature = "service")]
 use anyhow::{Context, Result};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
-use prost::Message;
 use serde::{Deserialize, Serialize};
 
 /// The generated messages and services.
@@ -24,35 +22,16 @@ pub mod proto {
     }
 }
 
-/// What a machine's agent is configured with, as virtax hands it over: a sleeping machine gets it as it wakes, before
-/// anything can call the agent, so an order that cannot wait is in it.
+/// Where virtax puts an order for a machine that does not run: a file that is a secret of the cluster, written before
+/// anything in the machine goes on. So it is there when the agent is told of the wake, and virtax waits for the agent.
+pub const ORDERED: &str = "/run/hotfix/order";
+
+/// What a machine's agent is configured with.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// The public keys of who may sign a fix.
     pub trust: Vec<String>,
-    /// An encoded [`proto::Order`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub order: Option<String>,
-}
-
-impl Config {
-    #[must_use]
-    pub fn ordering(mut self, order: &proto::Order) -> Self {
-        self.order = Some(STANDARD.encode(order.encode_to_vec()));
-        self
-    }
-
-    /// The order it brings, if any.
-    ///
-    /// # Errors
-    ///
-    /// When it cannot be read.
-    pub fn order(&self) -> Result<Option<proto::Order>> {
-        let Some(text) = &self.order else { return Ok(None) };
-        let bytes = STANDARD.decode(text).context("the order is not base64")?;
-        Ok(Some(proto::Order::decode(&*bytes).context("the order is not understood")?))
-    }
 }
 
 /// What an order is like: goes up when an agent of before would misunderstand one.
@@ -61,6 +40,8 @@ pub const SPEAKS: u32 = 1;
 /// The most that the files of one order may come to.
 #[cfg(feature = "service")]
 const MOST: u64 = 128 << 20;
+#[cfg(feature = "service")]
+const MOST_FILES: usize = 10_000;
 
 /// The files of an order.
 ///
@@ -80,6 +61,7 @@ pub fn unpack(packed: &[u8]) -> Result<Vec<Vec<u8>>> {
     while unpacked.read(&mut length[..1])? == 1 {
         unpacked.read_exact(&mut length[1..]).context("the order's files are cut short")?;
         let length = u64::from(u32::from_le_bytes(length));
+        anyhow::ensure!(length > 0 && files.len() < MOST_FILES, "the order's files are no files");
         let mut file = Vec::new();
         let there = unpacked.by_ref().take(length).read_to_end(&mut file)?;
         anyhow::ensure!(there as u64 == length, "the order's files are cut short");
@@ -88,7 +70,7 @@ pub fn unpack(packed: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(files)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "service"))]
 mod tests {
     use super::*;
 
@@ -96,21 +78,11 @@ mod tests {
     fn only_whole_files_are_unpacked() -> Result<()> {
         let pack = |raw: &[u8]| zstd::encode_all(raw, 3);
         assert!(unpack(&[])?.is_empty());
-        assert_eq!(unpack(&pack(b"\x02\0\0\0ab\0\0\0\0\x01\0\0\0c")?)?, [b"ab".to_vec(), Vec::new(), b"c".to_vec()]);
-        for cut in [&b"\x02\0\0\0a"[..], b"\x02\0", b"\xff\xff\xff\xffab"] {
+        assert_eq!(unpack(&pack(b"\x02\0\0\0ab\x01\0\0\0c")?)?, [b"ab".to_vec(), b"c".to_vec()]);
+        for cut in [&b"\x02\0\0\0a"[..], b"\x02\0", b"\xff\xff\xff\xffab", b"\0\0\0\0"] {
             assert!(unpack(&pack(cut)?).is_err());
         }
         assert!(unpack(b"ab").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn an_order_survives_the_configuration() -> Result<()> {
-        let order = proto::Order { number: 7, files: vec![0, 255, 1], ..Default::default() };
-        let config = Config { trust: vec!["ab".into()], order: None }.ordering(&order);
-        let read: Config = serde_json::from_str(&serde_json::to_string(&config)?)?;
-        assert_eq!(read.order()?, Some(order));
-        assert_eq!(serde_json::from_str::<Config>(r#"{"trust":[]}"#)?.order()?, None);
         Ok(())
     }
 }

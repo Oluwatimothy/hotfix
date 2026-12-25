@@ -10,7 +10,8 @@ service Agent {
   rpc Look(LookRequest) returns (Report);
 }
 
-// Every fix that is to be in force, and by that every one that is not.
+// Every fix that is to be in force, and by that every one that is not. One comes in a call, or, to a machine that is not
+// running then, as a file that virtax has put there by the time it wakes or starts.
 message Order {
   // An order replaces those with a lower number, however it arrives.
   uint64 number = 1;
@@ -45,11 +46,38 @@ message Report {
   Move last = 7;
   // The id of this boot of the kernel, which a hibernation leaves as it was.
   string boot = 8;
-  // The kernel's own flags for what went wrong in it since it started, as /proc/sys/kernel/tainted has them.
-  uint64 tainted = 9;
+  // What the order did to the machine, if that was no good: the kernel warned or faulted within a minute of being
+  // changed, or the machine went down. In that case it has come back without the fixes, and does without them until
+  // there is another order.
+  string harm = 9;
   // Which orders the agent understands. It stays in a machine's memory for as long as that has not started again, so
   // agents of every version there ever was may be out there.
   uint32 speaks = 10;
+  // Why the order is not on the machine's disk, when it is not. A machine that starts again has forgotten it.
+  string unkept = 11;
+}
+
+// What the agent keeps on the machine's disk of how an order has gone.
+message Trial {
+  uint64 order = 1;
+  // The build id of the kernel that was changed, and the boot of it. If a trial that is not over is found by another
+  // boot, the machine went down meanwhile.
+  string build_id = 2;
+  string boot = 3;
+  Health before = 4;
+  // The machine has run on well for long enough, so what happens to it from now on is not the order's doing.
+  bool over = 5;
+  // The harm that was done, which this boot of the kernel does not get rid of.
+  string harm = 6;
+}
+
+// How often something went wrong in a kernel since it started.
+message Health {
+  uint64 warnings = 1;
+  uint64 faults = 2;
+  uint64 stalls = 3;
+  // Its flags for things of that kind, as /proc/sys/kernel/tainted has them.
+  uint64 flags = 4;
 }
 
 message Fix {

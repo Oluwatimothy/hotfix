@@ -7,10 +7,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 const FILE: &str = "/proc/hotfix";
+/// The engine that the fixes of today are made for. One that is in a kernel stays until that starts again.
+pub const OURS: u32 = 1;
 
 /// What the engine says of itself. All of it is read from the kernel's text and lists at the time of asking.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
+    /// Which engine it is.
+    pub engine: u32,
     pub fixes: Vec<Fix>,
     pub last: Option<Move>,
 }
@@ -60,7 +64,7 @@ fn read(text: &str) -> Result<Option<State>> {
     for line in text.lines() {
         let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
         match what {
-            "engine" => {}
+            "engine" => state.engine = rest.parse()?,
             "last" => state.last = Some(moved(rest)?),
             "why" => state.last.get_or_insert_default().why = rest.to_owned(),
             "inside" => state.last.get_or_insert_default().inside.push(rest.to_owned()),
@@ -159,6 +163,7 @@ mod tests {
             fix hf_1 on\nfunc a on\nfunc b lost\nfix hf_2 off\nfunc c off\n";
         let state = read(text)?.context("it is not at work")?;
         let last = state.last.context("it was asked before")?;
+        assert_eq!(state.engine, OURS);
         assert_eq!((last.result, last.stopped, last.woke), (-16, Duration::from_nanos(41250), true));
         assert_eq!(last.inside, ["311 keyctl_pkey_query+0x41/0x130 some program"]);
         assert!(!state.fixes[0].in_force(), "one of its functions was lost");

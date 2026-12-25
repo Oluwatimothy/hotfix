@@ -26,7 +26,6 @@ required-features = ["service"]
 
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
 hotfix-fix.workspace = true
 prost.workspace = true
 serde.workspace = true

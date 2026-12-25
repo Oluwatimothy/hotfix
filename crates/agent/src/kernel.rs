@@ -7,8 +7,12 @@ use anyhow::{Context, Result, bail, ensure};
 use hotfix_fix::{Kernel, Module, hex, link};
 use rustix::io::Errno;
 
+use crate::proto::Health;
+
 const GNU: &[u8] = b"GNU\0";
 const BUILD_ID: u32 = 3;
+/// What `tainted` flags of things that should never be: a bad page, a fault, a warning, a processor that hung.
+const WRONG: u64 = 1 << 5 | 1 << 7 | 1 << 9 | 1 << 14;
 
 /// The kernel that runs.
 ///
@@ -30,6 +34,32 @@ fn build_id(mut notes: &[u8]) -> Option<String> {
             return Some(hex(notes.get(from..from + length)?));
         }
         notes = notes.get(from + length.next_multiple_of(4)..)?;
+    }
+}
+
+/// How often something has gone wrong in the kernel since it started. What it does not count is taken for never.
+#[must_use]
+pub fn health() -> Health {
+    let number = |file: &str| fs::read_to_string(file).ok().and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(0);
+    Health {
+        warnings: number("/sys/kernel/warn_count"),
+        faults: number("/sys/kernel/oops_count"),
+        stalls: number("/sys/kernel/rcu_stall_count"),
+        flags: number("/proc/sys/kernel/tainted") & WRONG,
+    }
+}
+
+/// What went wrong between two looks, if anything did.
+#[must_use]
+pub fn harm(before: &Health, now: &Health) -> Option<&'static str> {
+    if now.faults > before.faults {
+        Some("the kernel had a fault")
+    } else if now.stalls > before.stalls {
+        Some("a processor hung in the kernel")
+    } else if now.warnings > before.warnings || now.flags & !before.flags != 0 {
+        Some("the kernel warned of something that should never be")
+    } else {
+        None
     }
 }
 
@@ -87,6 +117,15 @@ fn last_words() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_wrong_before_is_no_harm() {
+        let before = Health { warnings: 1, flags: 1 << 9, ..Health::default() };
+        assert_eq!(harm(&before, &before), None);
+        assert!(harm(&before, &Health { warnings: 2, ..before }).is_some(), "it had warned before, and does again");
+        assert!(harm(&before, &Health { flags: 1 << 9 | 1 << 5, ..before }).is_some());
+        assert_eq!(harm(&before, &Health { faults: 1, warnings: 2, ..before }), Some("the kernel had a fault"));
+    }
 
     #[test]
     fn finds_the_build_id_among_other_notes() {
