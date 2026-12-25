@@ -177,21 +177,34 @@ impl Fleet {
         let (awake, asleep) = machines.into_iter().partition::<Vec<_>, _>(|machine| machine.phase == Phase::Running);
         let (awake, asleep) =
             tokio::join!(self.see_all(awake, wanted, Go::Meet, None), self.see_all(asleep, wanted, Go::Look, None));
-        let mut to_change = |seen: Vec<Seen>| {
-            let (done, left) = seen.into_iter().partition::<Vec<_>, _>(|seen| !matches!(seen.standing, Standing::Not(_)));
-            done.iter().for_each(|seen| rolled.count(&seen.standing));
-            (done, left)
+        let to_change = |seen: Vec<Seen>| {
+            seen.into_iter().partition::<Vec<_>, _>(|seen| matches!(seen.standing, Standing::Not(_)))
         };
-        let ((done, awake), (also_done, asleep)) = (to_change(awake), to_change(asleep));
-        for seen in done.into_iter().chain(also_done) {
-            let _ = says.send(Said::Seen(Box::new(seen))).await;
+        let ((mut awake, mut done), (mut asleep, also_done)) = (to_change(awake), to_change(asleep));
+        done.extend(also_done);
+        for seen in &done {
+            rolled.count(&seen.standing);
+            let _ = says.send(Said::Seen(Box::new(seen.clone()))).await;
         }
 
         if let Some(tried) = &how.tried
             && rolled.hurt == 0
-            && !self.rehearse_for(awake.iter().chain(&asleep), wanted, how, tried, says).await?
         {
-            how.halt.call();
+            if !self.rehearse_for(awake.iter().chain(&asleep), &done, wanted, how, tried, says).await? {
+                how.halt.call();
+            }
+            /* What could not be rehearsed is not done. */
+            let untried = |seen: &mut Seen| kernel(seen).is_some_and(|kernel| !tried.has(kernel, wanted));
+            let waits = if how.halt.is_called() {
+                Vec::new()
+            } else {
+                awake.extract_if(.., untried).chain(asleep.extract_if(.., untried)).collect::<Vec<_>>()
+            };
+            for mut seen in waits {
+                seen.standing = Standing::Not("no machine with its kernel can be copied now, to rehearse on".into());
+                rolled.count(&seen.standing);
+                let _ = says.send(Said::Seen(Box::new(seen))).await;
+            }
         }
 
         let mut left = awake.into_iter();
@@ -203,7 +216,7 @@ impl Fleet {
                 break;
             }
             let machines = left.by_ref().take(wave).map(|seen| seen.machine).collect();
-            let mut seen = self.see_all(machines, wanted, Go::Tell, Some(says)).await;
+            let mut seen = self.see_all(machines, wanted, how.go, Some(says)).await;
             if left.len() > 0 && seen.iter().any(|seen| seen.told) {
                 tokio::time::sleep(how.soak).await;
                 self.look_again(&mut seen).await;
@@ -230,23 +243,32 @@ impl Fleet {
     }
 
     /// Rehearses on a copy of one machine of each kernel that has not been tried yet, all at once. Whether all went well.
-    async fn rehearse_for(
+    /// The copy is of one that is to change if that can be, and else of any with that kernel.
+    async fn rehearse_for<'seen>(
         &self,
-        seen: impl Iterator<Item = &Seen>,
+        to_change: impl Iterator<Item = &'seen Seen> + Clone,
+        others: &'seen [Seen],
         wanted: &Wanted,
         how: &Manner,
         tried: &Tried,
         says: &mpsc::Sender<Said>,
     ) -> Result<bool> {
-        /* One that never answered may have any kernel. The copy tells, and waking such machines goes by the copy of one. */
         let mut of_each = BTreeMap::<_, Vec<_>>::new();
-        for seen in seen {
-            let kernel = kernel(seen);
-            let goes = kernel.is_some() || how.go == Go::Wake;
-            if goes && kernel.is_none_or(|kernel| !tried.has(kernel, wanted)) {
-                of_each.entry(kernel).or_default().push(seen.machine.clone());
+        for seen in to_change.clone() {
+            /* One that never answered may have any kernel. The copy tells, and waking such machines goes by the copy of one. */
+            let goes = kernel(seen).map_or(how.go == Go::Wake, |kernel| !tried.has(kernel, wanted));
+            if goes {
+                of_each.entry(kernel(seen)).or_default();
             }
         }
+        for seen in to_change.chain(others) {
+            let machine = &seen.machine;
+            let has_memory = matches!(machine.phase, Phase::Running | Phase::Hibernated) && machine.phase == machine.wanted;
+            if has_memory && let Some(machines) = of_each.get_mut(&kernel(seen)) {
+                machines.push(machine.clone());
+            }
+        }
+        of_each.retain(|_, machines| !machines.is_empty());
         let mut at_work = JoinSet::new();
         for machines in of_each.into_values() {
             let (fleet, wanted, soak) = (self.clone(), wanted.clone(), how.soak);

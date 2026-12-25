@@ -57,7 +57,8 @@ impl Fleet {
     /// Changes one machine, and looks at it again once it has run on.
     async fn changed(&self, machine: &Machine, wanted: &Wanted, soak: Duration) -> Seen {
         let machine = self.client.machine(&machine.id).get().await.unwrap_or_else(|_| machine.clone());
-        let mut seen = [self.see(machine, wanted, Go::Tell).await];
+        /* It is ours alone, so there is nothing it may not be put through. */
+        let mut seen = [self.see(machine, wanted, Go::Wake).await];
         tokio::time::sleep(soak).await;
         self.look_again(&mut seen).await;
         let [seen] = seen;

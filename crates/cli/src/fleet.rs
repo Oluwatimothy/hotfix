@@ -57,7 +57,9 @@ fn line(seen: &Seen) -> String {
             let asleep = if machine.phase == Phase::Running { "" } else { ", and asleep again" };
             format!("{count} in force{}{asleep}", still.unwrap_or_default())
         }
-        Standing::Ready => format!("{}, gets them as it wakes", machine.phase),
+        Standing::Ready => {
+            format!("{}, gets them as it {}", machine.phase, if machine.phase == Phase::Stopped { "starts" } else { "wakes" })
+        }
         standing => standing.to_string(),
     };
     format!("{}  {name:<20} {how}  ({:.0} ms)", machine.id, seen.took.as_secs_f64() * 1e3)

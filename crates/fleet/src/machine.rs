@@ -42,7 +42,7 @@ pub enum Go {
 pub enum Standing {
     /// Its kernel runs all that is wanted for it, and nothing else of ours. One that sleeps has it so in its memory.
     Right,
-    /// It sleeps, and gets what is wanted before virtax shows it as running again.
+    /// It does not run, and gets what is wanted as it wakes or starts, before virtax shows it as running.
     Ready,
     /// It has all that there is for its kernel, or gets it as it wakes. But something is wanted that nobody made for that
     /// kernel, so there the fault still is.
@@ -151,6 +151,8 @@ impl Fleet {
             Standing::Beyond("it brings a kernel of its own".into())
         } else {
             let done = match seen.machine.phase {
+                /* What is set on a machine as it comes out of a point or out of its sleep may never reach it. */
+                phase if phase != seen.machine.wanted => Ok(Standing::Not(format!("it is to be {} in a moment", seen.machine.wanted))),
                 Phase::Running => self.running(&mut seen, wanted, go).await,
                 Phase::Hibernated if go == Go::Wake => self.woken(&mut seen, wanted).await,
                 _ => self.asleep(&mut seen, wanted, go).await,
@@ -181,8 +183,28 @@ impl Fleet {
             seen.told = true;
         }
         let handle = self.client.machine(&seen.machine.id);
-        let patience = if had_it { agent::STILL_THERE_WITHIN } else { agent::STARTS_WITHIN };
-        let mut report = agent::look(&handle, &self.service, patience).await?;
+        let mut report = if seen.told {
+            agent::look(&handle, &self.service, agent::STARTS_WITHIN).await?
+        } else {
+            match agent::look(&handle, &self.service, agent::STILL_THERE_WITHIN).await {
+                /* Somebody set the agent on it before it ran, and so it never got it: see `asleep`. virtax forgets
+                 * what it takes for given only as a machine without the service wakes. */
+                Err(_) if !had_it && go < Go::Wake => {
+                    return Ok(Standing::Not(
+                        "the agent was set on it before it ran, and virtax does not bring it there: --wake mends that".into(),
+                    ));
+                }
+                Err(_) if !had_it => {
+                    handle.set_services(self.others(&seen.machine)).await?;
+                    handle.hibernate().wait().await.context("it does not go to sleep")?;
+                    handle.wake().wait().await.context("it does not wake")?;
+                    seen.machine = self.give(&seen.machine, &plain).await?;
+                    seen.told = true;
+                    agent::look(&handle, &self.service, agent::STARTS_WITHIN).await?
+                }
+                report => report?,
+            }
+        };
         let before = report.tainted;
         if !is_right(&report, wanted) && tell {
             let has = |id: &str| report.fixes.iter().any(|fix| fix.id == id && !fix.name.is_empty());
@@ -242,26 +264,32 @@ impl Fleet {
         let marked = kernel.as_ref().is_some_and(|kernel| seen.machine.labels.get(FIXES) == Some(&wanted.mark(kernel)));
         let config = self.config(&seen.machine);
         let given = config.as_ref().and_then(|config| config.order().ok().flatten());
-        if (config.is_none() && wanted.is_empty()) || (marked && given.is_none()) {
+        let stopped = seen.machine.phase == Phase::Stopped;
+        if config.is_none() && wanted.is_empty() {
             return Ok(Standing::Right);
+        }
+        if marked && given.is_none() {
+            /* One that is stopped has nothing in its memory. But its agent has its last order on its disk. */
+            return Ok(if stopped { Standing::Ready } else { Standing::Right });
         }
         if seen.machine.phase == Phase::Paused {
             return Ok(Standing::Not("it is paused, and nothing reaches it until it goes on".into()));
         }
-        if kernel.is_none() && seen.machine.phase == Phase::Hibernated {
-            if config.is_some() && go >= Go::Tell {
+        let Some(kernel) = kernel else {
+            if config.is_some() && !stopped && go >= Go::Tell {
                 seen.machine = self.client.machine(&seen.machine.id).set_services(self.others(&seen.machine)).await?;
             }
-            return Ok(Standing::Not("it sleeps, and can be given the agent only once it runs".into()));
-        }
-        let order = wanted.order(number(given.as_ref().map_or(0, |order| order.number)), kernel.as_deref(), |_| false);
+            return Ok(Standing::Not(format!("it is {}, and can be given the agent only once it runs", seen.machine.phase)));
+        };
+        let after = given.as_ref().map_or(0, |order| order.number);
+        let order = wanted.order(number(after), Some(&kernel), |_| false);
         let ids = |order: &Order| order.fixes.iter().map(|fix| fix.id.clone()).collect::<BTreeSet<_>>();
         let trusts = config.is_some_and(|config| config.trust == self.trust);
         if trusts && given.is_some_and(|given| ids(&given) == ids(&order)) {
             return Ok(Standing::Ready);
         }
         if go < Go::Tell {
-            return Ok(Standing::Not("it sleeps, and has not been told of this".into()));
+            return Ok(Standing::Not(format!("it is {}, and has not been told of this", seen.machine.phase)));
         }
         let config = Config { trust: self.trust.clone(), order: None }.ordering(&order);
         seen.machine = self.give(&seen.machine, &config).await?;
