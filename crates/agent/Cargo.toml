@@ -1,0 +1,15 @@
+[package]
+name = "hotfix-agent"
+description = "Runs inside a virtax machine and keeps its kernel as it was ordered to be"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hotfix-fix.workspace = true
+rustix.workspace = true
+
+[lints]
+workspace = true
