@@ -20,6 +20,22 @@ function by function: the code, what it refers to, and what the kernel's side ta
 entries, jump labels, lock prefixes, constants that are written in at boot) say of it. The functions that differ are the
 ones to replace.
 
+**It accounts for the rest.** What differs and is *not* taken along is where a fix goes wrong in silence: a table that
+only boot reads, an init function that would have to run, a constant that somebody else has the address of, a string in
+the assembler. So the forge goes through everything the two objects do not have in common, and each difference has to be
+something the fix takes along or something that cannot matter to a kernel that runs. What it cannot place ends it. Some of
+what that comes to:
+
+- Types are compared in the compiler's debug information, in every file that the change goes into. That a file's code
+  came out the same does not mean that what it leaves in memory still looks right to code that did not.
+- A constant that changed goes along only if nobody keeps its address. The forge follows the address through each
+  function that names it, over branches, exception fixups and jumps that the kernel is still to write, and refuses if it
+  gets into memory, into a call or back to a caller.
+- What a changed file becomes outside the kernel's own C (the vDSO, the EFI stub, what is assembled) has to stay the same
+  to the last byte.
+- Each part of a patch has to land in the function that it was made for. `patch` is content with lines that look alike.
+- Nothing may refer to memory that was given back once the kernel had started.
+
 **It checks that the kernel it built is the kernel that runs.** virtax pins the hash of its kernel image, so the build
 gives the same image to the last byte. Each function that is to be replaced is also read side by side with the one in
 that image, instruction by instruction. That is where the addresses of static functions and variables come from, too:
@@ -29,11 +45,11 @@ two statics of one name cannot be told apart by a symbol table, but they can by 
 
 | refused because | why that matters |
 |---|---|
-| it changes a type | values with the old layout are in memory now. Layouts are compared in the compiler's debug information, not guessed from the patch |
+| it changes a type | values with the old layout are in memory now |
 | it changes data | the kernel has been using the old value since it started |
-| it only changes what runs at boot | the running kernel is past that |
+| it only runs at boot | the running kernel is past that |
 | there is no room | the kernel rewrites its own code (a static key, an alternative) where the jump would go |
-| it touches what the move itself runs through | the code that stops the processors and writes text cannot be replaced by means of itself |
+| it is always in use | the scheduler, a thread's main loop, and what stops the processors and writes to code are never empty |
 | it is not only C | |
 
 **It brings what is missing.** A commit out of the middle of a stable branch often does not apply, or does not compile,
@@ -45,10 +61,14 @@ memory, with a manifest and an ed25519 signature over all of it. The kernel's `o
 the engine relies on its unwind data. If a kernel already has a change, or does not have the code it is to, the forge
 signs a file that says just that, so that "nothing to do" can be told from "nobody looked".
 
+Two fixes for one kernel may not change the same source file. The compiler takes a file as a whole: a caller may count on
+the registers that its callee happens to leave alone. `hotfix forge NAME COMMIT COMMIT…` makes one fix of several
+changes.
+
 ## The engine
 
-One GPL module of 840 lines, with one file: `/proc/hotfix`. Write `+fix -fix` to it, and all of that happens in one
-instant or none of it does.
+One GPL module of about a thousand lines, with one file: `/proc/hotfix`. Write `+fix -fix` to it, and all of that happens
+in one instant or none of it does.
 
 1. **Is this the code?** Every byte of each old function is compared with what it was built as, apart from those that
    the kernel rewrites itself.
@@ -56,12 +76,16 @@ instant or none of it does.
    machine runs on*. For each task that is clear, the engine notes how often it has been switched away from.
 3. **The door.** A task that is inside a function about to change is given work to do on its way out of the kernel:
    wait at the door. Otherwise a busy function would never be empty, for one task is back in before another is out. A
-   task that sleeps in there is woken as if by a signal, which is how livepatch does it: its system call is begun
-   again, and the program does not notice.
+   task that sleeps in there is woken as if by a signal, which is how livepatch does it. Nearly every system call is then
+   begun again without the program knowing. A few, such as `epoll_wait`, answer `EINTR`, as they do to a program that was
+   stopped and goes on.
 4. **The stop.** The processors are stopped together. Only tasks whose count has moved since step 2 are walked again,
    so how long the machine stands still does not grow with how many tasks it has. If somebody is inside after all,
    nothing is written, and it starts over.
-5. **The write.** Five bytes at each function become a jump, and the processors go on after a `sync_core()`.
+5. **The write.** Five bytes at each function become a jump. Non-maskable interrupts cannot be held off even now, and
+   what they run may be just what is being written. So the first byte becomes a breakpoint, then the other four are
+   written, then the first, and between the steps every processor drops what it has fetched. An interrupt that comes by
+   meanwhile traps, and is sent on to the new function.
 
 A fix that takes over from another of the same functions replaces it within the same stop, so there is no instant at
 which neither is in force. Code is never unloaded: something may still point to it.
@@ -75,13 +99,21 @@ That is a little more than any one of them lost.
 ## The agent
 
 virtax starts it as a guest service: the machine's image needs nothing in it, and it speaks over virtax's own channel,
-so the machine needs no network. It takes an order (the fixes that are to be in force, all of them), keeps it on the
-machine's disk, and has the engine make it so. After a restart it does that by itself, before anybody asks.
+so the machine needs no network. It takes an order (the fixes that are to be in force, all of them, signed), has the
+engine make it so, and then keeps it on the machine's disk. After a restart it does that by itself, before anybody asks.
 
 It uses all three of virtax's hooks. virtax shows a machine as running after a wake, and captures it, only once the
-agent has answered. **So a sleeping machine that is told of a fix is never seen running without it.** Since nothing can
-be sent to a machine that is asleep, its order goes into the agent's configuration, which init hands over as the machine
-wakes.
+agent has answered. **So a sleeping machine that is told of a fix is never seen running without it.** Nothing can be sent
+to a machine that is asleep, so its order lies in a secret of virtax's that the machine gets as a file when it wakes, and
+all machines that need the same one share it.
+
+**A change is on trial for a minute.** What it was is on the disk before it is trusted. If the kernel warns, faults or
+stalls in that minute, the machine is reported as hurt. If the machine goes down, the agent finds the trial unfinished
+after the restart, and says so instead of putting the same thing in again.
+
+A kernel that runs into a bug ends the thread it was working for and goes on. That thread may be the agent's, in the
+middle of a change and with all of the agent's state locked. The agent watches for that, answers that the kernel ended it,
+and starts anew.
 
 A fix can bring its own test, a small program that tries the fault. The agent runs it after each change. A kernel that
 has the fix in force and still fails its test is reported as hurt.
@@ -99,14 +131,15 @@ A rollout goes like this:
    or does not answer, the rollout ends there, and no machine was touched. This is what virtax makes possible: the copy
    is not a test system that looks like production, but production as it was a second ago.
 3. **Waves** of 1, 4, 16, 64 and so on. After each, the machines run on for a while and are asked again. One that is
-   hurt ends it all.
-4. **The sleepers** last. They get their order in their configuration, or with `--wake` are woken, changed, and put back
-   to sleep.
+   hurt ends it all. The machines of one host take turns, so that their processors do not all have to stop at once.
+4. **The sleepers** last. Their order is laid ready, or with `--wake` they are woken, changed, and put back to sleep.
+
+A machine that was hurt keeps that mark. It is only ever told to undo things, until something else is wanted.
 
 `hotfix serve` follows virtax's events, so a machine that is created, woken or started again is seen to as that
-happens, and it looks at everything every 30 seconds in case something went unheard. After a hurt machine or a bad
-rehearsal it changes nothing more until the directory changes. An empty directory is taken for a mistake: to take every
-fix away, one has to say so (`hotfix roll --undo-all`).
+happens. It looks at what is on trial every two seconds, and at everything every thirty in case something went unheard.
+After a hurt machine or a bad rehearsal it changes nothing more until the directory changes. An empty directory is taken
+for a mistake: to take every fix away, one has to say so (`hotfix roll --undo-all`).
 
 `hotfix bake` makes a new point from an old one, with the fixes in its memory, so that every machine made from it is
 right from its first instruction.
@@ -114,15 +147,26 @@ right from its first instruction.
 Every state is one of six, and the words are meant exactly:
 
 - **as wanted**: the kernel's text shows it, or did when the machine went to sleep;
-- **ready**: it does not run, and gets it as it wakes or starts;
+- **ready**: it does not run, and will be as wanted once it wakes or starts;
 - **still open**: something is wanted that nobody forged for its kernel;
 - **not as wanted**, and why;
-- **hurt**: its kernel has reported a fault since the change;
+- **hurt**: its kernel has reported a fault since the change, or it went down;
 - **left alone**: it brings a kernel of its own.
+
+## What it costs a cluster
+
+**A rollout captures one machine for each kernel.** virtax write-protects a machine's memory when it captures it, so a
+change right after that waits for pages to be copied. The fleet leaves half a second between the two.
+
+**A capture takes room in the storage pool**: at least two segments of 64 MiB for each disk, even when next to nothing
+changed, and virtax does not merge layers. A pool that is nearly full makes writes in the guests wait. One rehearsal is
+nothing; hundreds of them on a small pool, as in a test, are.
+
+**A wake takes about 150 ms longer** once a machine has a guest service with a wake hook, whatever that service does.
 
 ## Where virtax got in the way
 
-Two things cost some time, and may be of use to who works on virtax. Both are in 0.1.21.
+Three things cost some time, and may be of use to whoever works on virtax. All are in 0.1.21.
 
 **A machine that gets its first guest service before it runs never gets that service's files.** When a worker takes up a
 machine that sleeps or comes out of a point, it notes every service that is configured by then as given
@@ -133,3 +177,8 @@ until the machine is taken up once more without it. Hotfix sets its agent on suc
 
 **A copy has to have a net for each one that the original has.** Making a machine from a point without them is refused, so
 a copy that is to reach nobody needs a network of its own. Hotfix makes one for each copy, with `Egress::Nothing`.
+
+**virtax does not count points among those that use a secret.** A secret that a machine has as a file cannot be removed.
+One that only the machine inside a point has can be, and a machine that is made from the point afterwards starts, but names
+a secret that is gone. An order that waits in there would be lost that way, so Hotfix looks at the machines and then at the
+points before it takes an old one away.

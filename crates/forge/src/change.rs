@@ -42,7 +42,7 @@ const LEFT_OUT: [&str; 12] = [
 ];
 
 /// Where new data may be. Elsewhere the kernel does something with it, mostly as it starts.
-const PLAIN_DATA: [&str; 10] = [
+const PLAIN_DATA: [&str; 11] = [
     "__tracepoint_str",
     ".data.",
     ".bss.",
@@ -51,6 +51,7 @@ const PLAIN_DATA: [&str; 10] = [
     ".data..read_mostly",
     ".data..once",
     ".data.once",
+    ".data..do_once",
     ".data..cacheline_aligned",
     ".data.rel.ro",
 ];

@@ -1,0 +1,16 @@
+name: check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Those of the forge compile C the way the kernel is compiled, so they need the runner's gcc too.
+      - run: cargo test --workspace --locked
+      - run: for one in tests/guest/*.c; do gcc -O2 -Wall -Wextra -Werror -pthread -o /dev/null "$one"; done
+      - run: bash -n setup/* tests/cluster/*
