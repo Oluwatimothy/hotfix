@@ -15,8 +15,9 @@
  *   3. The processors are stopped together. Only tasks that ran since step 2
  *      are walked again, so the stop is short however many tasks there are.
  *      If one of them is inside after all, nothing is written and it starts over.
- *   4. The first five bytes of each function become a jump, and the processors
- *      go on.
+ *   4. The first five bytes of each function become a jump, behind a breakpoint
+ *      while they are written: there is one kind of interrupt that nothing
+ *      holds off. Then the processors go on.
  *
  * A fix is never unloaded: once off, its code stays where a pointer to it may
  * still be. /proc/hotfix is the whole interface.
@@ -27,11 +28,14 @@
 #include <linux/capability.h>
 #include <linux/cpu.h>
 #include <linux/delay.h>
+#include <linux/kdebug.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/memory.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/pid.h>
+#include <linux/preempt.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -71,18 +75,22 @@ struct span {
 	unsigned long from, to;
 };
 
-/* Five bytes to write, and the five that must be there first. */
+/* Five bytes to write, the five that must be there first, and where to send
+ * whoever comes by between the two. */
 struct poke {
 	u8 *at;
 	const u8 *from, *to;
+	void *by;
 };
 
-/* A task that was asleep and in nobody's way, and how often it had been
- * switched away from by then. If that has not moved, it has not run. */
+/* A task, and how often it had been switched away from when it was asleep and
+ * in nobody's way: if that has not moved, it has not run. Or else RAN. */
 struct seen {
 	struct task_struct *task;
 	unsigned long switches;
 };
+
+#define RAN ULONG_MAX
 
 struct in_the_way {
 	pid_t pid;
@@ -99,8 +107,9 @@ struct move {
 	struct seen *seen;
 	unsigned int nr_seen, room;
 
-	atomic_t arrived;
-	int done, result;
+	atomic_t arrived, forgot;
+	int step, result;
+	bool done;
 
 	struct in_the_way named[NAMED_MOST];
 	unsigned int nr_in_the_way;
@@ -108,7 +117,7 @@ struct move {
 	struct task_struct *inside[KEPT_MOST], *kept[KEPT_MOST];
 	unsigned int nr_inside, nr_kept;
 
-	unsigned int tasks, walked, tries, most_kept;
+	unsigned int tasks, walked, tries, most_kept, came_by;
 	bool woke;
 	s64 stopped_ns, shut_ns;
 };
@@ -119,7 +128,7 @@ static struct {
 	int result;
 	char why[160];
 	struct in_the_way named[NAMED_MOST];
-	unsigned int nr_in_the_way, tasks, walked, tries, most_kept;
+	unsigned int nr_in_the_way, tasks, walked, tries, most_kept, came_by;
 	bool woke;
 	s64 stopped_ns, shut_ns;
 } last;
@@ -245,12 +254,13 @@ static int make_room(struct move *move)
 	return 0;
 }
 
-/* Walks every sleeping task's stack. A task that runs meanwhile is left for
- * the stop. */
+/* Walks every sleeping task's stack, and keeps hold of every task there is. One
+ * that runs meanwhile is walked in the stop. */
 static int survey(struct move *move)
 {
 	struct task_struct *process, *task;
 	unsigned long before, where;
+	enum found found;
 	int error;
 
 	forget_seen(move);
@@ -260,24 +270,21 @@ static int survey(struct move *move)
 	forget_inside(move);
 	rcu_read_lock();
 	for_each_process_thread(process, task) {
-		if (task == current || READ_ONCE(task->on_cpu))
-			continue;
-		before = switches(task);
-		smp_rmb();	/* the count before the stack it vouches for */
-		switch (look(move, task, &where)) {
-		case INSIDE:
-			name(move, task, where);
-			continue;
-		case UNSURE:
-			continue;
-		case CLEAR:
-			break;
-		}
-		smp_rmb();	/* and the stack before the count is read again */
-		if (READ_ONCE(task->on_cpu) || switches(task) != before)
+		if (task == current)
 			continue;
 		if (move->nr_seen == move->room)
 			break;
+		before = RAN;
+		if (!READ_ONCE(task->on_cpu)) {
+			before = switches(task);
+			smp_rmb();	/* the count before the stack it vouches for */
+			found = look(move, task, &where);
+			smp_rmb();	/* and the stack before the count is read again */
+			if (found == INSIDE)
+				name(move, task, where);
+			if (found != CLEAR || READ_ONCE(task->on_cpu) || switches(task) != before)
+				before = RAN;
+		}
 		get_task_struct(task);
 		move->seen[move->nr_seen++] = (struct seen){ task, before };
 	}
@@ -299,6 +306,25 @@ static bool clear_of(struct move *move, struct task_struct *task)
 }
 
 /*
+ * Goes on in what the survey saw, up to `to`. A task that exits is off the list
+ * for a while before it has stopped running, so those that have left it since
+ * are looked at too. One that had left it before the survey is seen by nobody:
+ * it may finish what it is in of the old code, as nothing calls it again.
+ */
+static unsigned int pass(struct move *move, unsigned int from, unsigned int to)
+{
+	struct seen *seen;
+
+	for (; from < to; from++) {
+		seen = &move->seen[from];
+		if (!pid_alive(seen->task) && READ_ONCE(seen->task->__state) != TASK_DEAD &&
+		    switches(seen->task) != seen->switches)
+			clear_of(move, seen->task);
+	}
+	return to;
+}
+
+/*
  * Nothing but the stoppers is on a processor now, so a task whose count is the
  * one it was seen with has slept all along: its stack is the one walked then.
  * The task list keeps its order, new tasks at its end, so the two are read
@@ -312,23 +338,74 @@ static int nobody_inside(struct move *move)
 	move->tasks = move->walked = 0;
 	for_each_process_thread(process, task) {
 		move->tasks++;
-		for (ahead = next; ahead < move->nr_seen && ahead < next + 16; ahead++)
+		for (ahead = next; ahead < move->nr_seen && !pid_alive(move->seen[ahead].task);)
+			ahead++;
+		next = pass(move, next, ahead);
+		for (; ahead < move->nr_seen && ahead < next + 16; ahead++)
 			if (move->seen[ahead].task == task)
 				break;
 		if (ahead < move->nr_seen && move->seen[ahead].task == task) {
-			next = ahead + 1;
+			next = pass(move, next, ahead) + 1;
 			if (switches(task) == move->seen[ahead].switches)
 				continue;
 		}
 		clear_of(move, task);
 	}
+	pass(move, next, move->nr_seen);
 	for_each_online_cpu(cpu)
 		clear_of(move, idle_task(cpu));
 	return move->nr_in_the_way ? -EBUSY : 0;
 }
 
+/*
+ * One kind of interrupt cannot be held off, and what it runs may be what is
+ * written just then. So the bytes go in as they do in a kernel that runs on: a
+ * breakpoint in place of the first, then the others, then the first. After each
+ * step every processor forgets what it has fetched. Whoever comes by meanwhile
+ * traps, and is sent on by came_by().
+ */
+static struct move *writing;
+
+static int poke_order(const void *a, const void *b)
+{
+	const struct poke *x = a, *y = b;
+
+	return x->at < y->at ? -1 : x->at > y->at;
+}
+
+static int came_by(struct notifier_block *unused, unsigned long what, void *data)
+{
+	struct pt_regs *regs = ((struct die_args *)data)->regs;
+	struct move *move = READ_ONCE(writing);
+	struct poke *poke, key;
+
+	if (what != DIE_INT3 || !move || user_mode(regs))
+		return NOTIFY_DONE;
+	key.at = (u8 *)regs->ip - INT3_INSN_SIZE;
+	poke = bsearch(&key, move->pokes, move->nr_pokes, sizeof(key), poke_order);
+	if (!poke)
+		return NOTIFY_DONE;
+	regs->ip = (unsigned long)poke->by;
+	move->came_by++;
+	return NOTIFY_STOP;
+}
+
+static struct notifier_block traps = { .notifier_call = came_by, .priority = INT_MAX - 1 };
+
+/* An interrupt that is in the middle of the bytes returns before its processor
+ * answers this. */
+static void all_forget(struct move *move)
+{
+	atomic_set(&move->forgot, 1);
+	smp_store_release(&move->step, move->step + 1);
+	sync_core();
+	while (atomic_read(&move->forgot) < num_online_cpus())
+		cpu_relax();
+}
+
 static int write_all(struct move *move)
 {
+	static const u8 trap = INT3_INSN_OPCODE;
 	unsigned int i;
 	int error = nobody_inside(move);
 
@@ -337,24 +414,43 @@ static int write_all(struct move *move)
 	for (i = 0; i < move->nr_pokes; i++)
 		if (memcmp(move->pokes[i].at, move->pokes[i].from, HOTFIX_JUMP))
 			return -EUCLEAN;
+	WRITE_ONCE(writing, move);
 	for (i = 0; i < move->nr_pokes; i++)
-		text_poke(move->pokes[i].at, move->pokes[i].to, HOTFIX_JUMP);
+		text_poke(move->pokes[i].at, &trap, 1);
+	all_forget(move);
+	for (i = 0; i < move->nr_pokes; i++)
+		text_poke(move->pokes[i].at + 1, move->pokes[i].to + 1, HOTFIX_JUMP - 1);
+	all_forget(move);
+	for (i = 0; i < move->nr_pokes; i++)
+		text_poke(move->pokes[i].at, move->pokes[i].to, 1);
+	all_forget(move);
+	WRITE_ONCE(writing, NULL);
 	return 0;
 }
 
+/* The first here does the work, once all the others are here as well and run
+ * nothing but this. */
 static int stopped(void *data)
 {
 	struct move *move = data;
+	int step = 0, now;
 
 	if (atomic_inc_return(&move->arrived) == 1) {
-		move->result = write_all(move);
-		smp_store_release(&move->done, 1);
-	} else {
-		while (!smp_load_acquire(&move->done))
+		while (atomic_read(&move->arrived) < num_online_cpus())
 			cpu_relax();
+		move->result = write_all(move);
+		smp_store_release(&move->done, true);
+		return 0;
 	}
-	/* No processor may go on with instructions it fetched before. */
-	sync_core();
+	while (!smp_load_acquire(&move->done)) {
+		now = smp_load_acquire(&move->step);
+		if (now != step) {
+			step = now;
+			sync_core();
+			atomic_inc(&move->forgot);
+		}
+		cpu_relax();
+	}
 	return 0;
 }
 
@@ -363,7 +459,8 @@ static int stop_and_write(struct move *move)
 	ktime_t began;
 
 	atomic_set(&move->arrived, 0);
-	move->done = 0;
+	move->step = 0;
+	move->done = false;
 	cpus_read_lock();
 	mutex_lock(&text_mutex);
 	/* A processor stands still from when it is told to until the last of them
@@ -442,8 +539,10 @@ static bool keep_out(struct move *move, bool wake)
 /* One time the door is shut: as soon as nobody is inside, the move is made. */
 static int with_the_door_shut(struct move *move, unsigned int *shut_ms)
 {
-	ktime_t began = ktime_get();
+	struct callback_head *work;
+	struct task_struct *task;
 	bool leaving = false;
+	ktime_t began = 0;
 	s64 ms;
 	int error;
 
@@ -455,7 +554,7 @@ static int with_the_door_shut(struct move *move, unsigned int *shut_ms)
 			error = move->nr_in_the_way ? -EBUSY : stop_and_write(move);
 		if (error != -EBUSY)
 			break;
-		if (!move->nr_kept)
+		if (!began)
 			began = ktime_get();
 		ms = ktime_ms_delta(ktime_get(), began);
 		leaving = keep_out(move, ms >= WAKE_AFTER);
@@ -468,8 +567,13 @@ static int with_the_door_shut(struct move *move, unsigned int *shut_ms)
 	wake_up_all(&door);
 	if (move->nr_kept)
 		move->shut_ns = max(move->shut_ns, ktime_to_ns(ktime_sub(ktime_get(), began)));
-	while (move->nr_kept)
-		put_task_struct(move->kept[--move->nr_kept]);
+	while (move->nr_kept) {
+		task = move->kept[--move->nr_kept];
+		/* One that has not come to the door by now need not any more. */
+		work = task_work_cancel_func(task, at_the_door);
+		kfree(work);
+		put_task_struct(task);
+	}
 	/* They were leaving, but had to wait for a processor to do it on. */
 	if (leaving)
 		*shut_ms = min(*shut_ms * 2, SHUT_MOST);
@@ -560,7 +664,7 @@ static int plan_coming(struct move *move, struct hotfix *fix, struct hotfix_func
 	memcpy(func->was, under ? under->was : at, HOTFIX_JUMP);
 	__text_gen_insn(func->jump, JMP32_INSN_OPCODE, at, func->new, HOTFIX_JUMP);
 	move->pokes[move->nr_pokes++] = (struct poke){ at, under ? under->jump : func->was,
-						       func->jump };
+						       func->jump, func->new };
 	move->spans[move->nr_spans++] = (struct span){ func->old, func->old_end };
 	if (func->cold)
 		move->spans[move->nr_spans++] = (struct span){ func->cold, func->cold_end };
@@ -577,7 +681,7 @@ static void plan_going(struct move *move, struct hotfix_func *func)
 		if (other->move == HOTFIX_COMES && func_at(other, func->old))
 			return;
 	move->pokes[move->nr_pokes++] = (struct poke){ (u8 *)func->old + func->at, func->jump,
-						       func->was };
+						       func->was, func->new };
 }
 
 static int plan(struct move *move)
@@ -616,6 +720,7 @@ static int plan(struct move *move)
 				return error;
 		}
 	sort(move->spans, move->nr_spans, sizeof(*move->spans), span_order, NULL);
+	sort(move->pokes, move->nr_pokes, sizeof(*move->pokes), poke_order, NULL);
 	return 0;
 }
 
@@ -672,6 +777,7 @@ static void remember(const struct move *move, int result)
 	last.most_kept = move->most_kept;
 	last.shut_ns = move->shut_ns;
 	last.woke = move->woke;
+	last.came_by = move->came_by;
 	last.stopped_ns = move->stopped_ns;
 }
 
@@ -691,6 +797,12 @@ static void work(struct work_struct *unused)
 		goto out;
 	}
 	error = understand(asked.says, &wait_ms);
+	/* Where a task may lose its processor between any two instructions, one
+	 * that is on its way out and off the list may be in the five bytes. */
+	if (!error && preempt_model_preemptible()) {
+		because("this kernel may preempt itself anywhere");
+		error = -EOPNOTSUPP;
+	}
 	if (!error)
 		error = plan(move);
 	if (!error && move->nr_pokes)
@@ -758,14 +870,18 @@ static int tell(struct seq_file *to, void *unused)
 	seq_printf(to, "engine %d\n", ENGINE);
 	if (last.any) {
 		seq_printf(to,
-			   "last %d stopped_ns=%lld tasks=%u walked=%u tries=%u kept=%u kept_ns=%lld woke=%d\n",
+			   "last %d stopped_ns=%lld tasks=%u walked=%u tries=%u kept=%u kept_ns=%lld woke=%d came_by=%u\n",
 			   last.result, last.stopped_ns, last.tasks, last.walked, last.tries,
-			   last.most_kept, last.shut_ns, last.woke);
+			   last.most_kept, last.shut_ns, last.woke, last.came_by);
 		if (last.why[0])
 			seq_printf(to, "why %s\n", last.why);
-		for (i = 0; i < min(last.nr_in_the_way, NAMED_MOST); i++)
-			seq_printf(to, "inside %d %ps %s\n", last.named[i].pid,
-				   (void *)last.named[i].where, last.named[i].comm);
+		for (i = 0; i < min(last.nr_in_the_way, NAMED_MOST); i++) {
+			seq_printf(to, "inside %d %ps ", last.named[i].pid,
+				   (void *)last.named[i].where);
+			/* A task calls itself what it likes. */
+			seq_escape_str(to, last.named[i].comm, ESCAPE_SPACE | ESCAPE_SPECIAL, "\n\\");
+			seq_putc(to, '\n');
+		}
 	}
 	list_for_each_entry(fix, &fixes, all) {
 		seq_printf(to, "fix %s %s\n", fix->name, fix->on ? "on" : "off");
@@ -832,6 +948,7 @@ static int __init begin(void)
 		destroy_workqueue(worker);
 		return -ENOMEM;
 	}
+	register_die_notifier(&traps);
 	pr_info("engine %d is ready\n", ENGINE);
 	return 0;
 }
