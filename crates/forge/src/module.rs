@@ -24,11 +24,12 @@ pub fn by_name(kernel: &Kernel, name: &str) -> Result<Import> {
     Ok(Import { address: there.address, moves: !there.absolute })
 }
 
-/// Has the kernel's build make `name`.ko of what is in `at`.
+/// Has the kernel's build make `name`.ko of what is in `at`. What the module uses it is given by address, so it asks for
+/// nothing by name, and need not say either whose names it would ask for.
 fn make(tree: &Tree, at: &Path, name: &str) -> Result<Vec<u8>> {
     let place = at.canonicalize()?;
     let script = format!(
-        "make -s -C {} M={} KBUILD_MODPOST_WARN=1 modules && objcopy --strip-debug -R .comment {name}.ko || exit 1\n",
+        "make -s -C {} M={} KBUILD_MODPOST_WARN=1 CONFIG_MODULE_ALLOW_MISSING_NAMESPACE_IMPORTS=y modules && objcopy --strip-debug -R .comment {name}.ko || exit 1\n",
         tree.built.display(),
         place.display()
     )

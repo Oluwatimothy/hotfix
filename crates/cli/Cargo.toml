@@ -8,9 +8,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
 hotfix-fix.workspace = true
+hotfix-fleet.workspace = true
 hotfix-forge.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 
 [lints]
 workspace = true

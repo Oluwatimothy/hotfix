@@ -37,7 +37,8 @@ const LEFT_OUT: [&str; 10] = [
 ];
 
 /// Where new data may be. Elsewhere the kernel does something with it, mostly as it starts.
-const PLAIN_DATA: [&str; 9] = [
+const PLAIN_DATA: [&str; 10] = [
+    "__tracepoint_str",
     ".data.",
     ".bss.",
     ".rodata.",
@@ -164,7 +165,7 @@ impl<'object> Side<'object> {
                     let (Ok(at), offset) = self.object.aim(reloc, None)? else { refuse!(Unknown, "an alternative is in another object") };
                     let replacement = &self.object.sections[at];
                     let (from, size) = (u64::try_from(offset)?, u64::from(table.data[usize::try_from(entry.at + 13)?]));
-                    instead = Some(self.shape(replacement, from, size, None, named)?);
+                    instead = Some(self.shape(replacement, from, size, Some(&replacement.code(from, size)?), named)?);
                     about.holes.retain(|(at, ..)| *at != 4);
                 }
                 _ => {}
@@ -275,44 +276,45 @@ fn pair_data(old: &Side<'_>, new: &Side<'_>) -> Result<BTreeMap<usize, Fate>> {
         let named = |symbol: usize| unnumbered(side.name(symbol)).to_owned();
         Ok((side.shape(section, symbol.offset, symbol.size, None, &named)?, symbol.size))
     };
-    let users = |side: &Side<'_>, thing: usize| -> Result<BTreeSet<String>> {
-        let mut users = BTreeSet::new();
+    /* Who uses what. The compiler numbers statics of one name, but it does not number their users. */
+    let users = |side: &Side<'_>| -> Result<HashMap<usize, BTreeSet<String>>> {
+        let mut users = HashMap::<_, BTreeSet<_>>::new();
         for function in side.object.functions() {
-            if side.object.refers(function)?.contains_key(&thing) {
-                users.insert(side.name(function).trim_end_matches(".cold").to_owned());
+            for thing in side.object.refers(function)?.into_keys() {
+                users.entry(thing).or_default().insert(side.name(function).trim_end_matches(".cold").to_owned());
             }
         }
         Ok(users)
+    };
+    let (used, uses) = (users(old)?, users(new)?);
+    let share = |before: usize, after: usize| match (used.get(&before), uses.get(&after)) {
+        (Some(then), Some(now)) => !then.is_disjoint(now),
+        (then, now) => then.is_none() && now.is_none(),
     };
 
     let (was, is) = (group(old), group(new));
     let mut fates = BTreeMap::new();
     for (name, things) in &is {
         let mut left = was.get(name).cloned().unwrap_or_default();
-        let as_many = left.len() == things.len();
         for &thing in things {
             let (_, section) = new.object.section_of(thing).context("data is nowhere")?;
             let now = shape(new, thing)?;
-            let mut twin = None;
+            let harmless = throwaway(name, &section.name);
+            let mut twins = Vec::new();
             for (at, &candidate) in left.iter().enumerate() {
-                if shape(old, candidate)? == now && (things.len() == 1 || !section.is_written() || as_many) {
-                    twin = Some(at);
-                    break;
+                if shape(old, candidate)? == now {
+                    twins.push(at);
                 }
             }
-            if let Some(at) = twin {
-                let before = left.remove(at);
-                /* Statics of one name are told apart by who uses them, or not at all. */
-                if things.len() > 1 && section.is_written() && !throwaway(&section.name) {
-                    let (then, now) = (users(old, before)?, users(new, thing)?);
-                    if !then.is_empty() && !now.is_empty() && then.is_disjoint(&now) {
-                        refuse!(Unknown, "several statics are named {name}, and which is which cannot be told");
-                    }
-                }
-                fates.insert(thing, Fate::Kept(before));
+            let shared = twins.iter().copied().find(|&at| share(left[at], thing));
+            /* What nobody writes to is as good as another of its kind. What is written to has to be the very one, which
+             * its name says if nothing else has it, and otherwise who uses it. */
+            let any = things.len() == 1 || !section.is_written() || harmless;
+            if let Some(at) = shared.or_else(|| twins.first().copied().filter(|_| any)) {
+                fates.insert(thing, Fate::Kept(left.remove(at)));
                 continue;
             }
-            if section.is_written() && !left.is_empty() && !throwaway(&section.name) {
+            if section.is_written() && !left.is_empty() && !harmless {
                 if things.len() == 1 {
                     refuse!(Data, "{name} would start out as something else, and the kernel has used it since it started");
                 }
@@ -343,9 +345,10 @@ fn pair_data(old: &Side<'_>, new: &Side<'_>) -> Result<BTreeMap<usize, Fate>> {
     Ok(fates)
 }
 
-/// Data that says whether something has been warned of: a second one does no harm.
-fn throwaway(section: &str) -> bool {
-    section.starts_with(".data..once") || section.starts_with(".data.once")
+/// Data that only says whether, or how often, something has been said, and data that a tracer reads names from: a second
+/// one does no harm.
+fn throwaway(name: &str, section: &str) -> bool {
+    name == "_rs" || [".data..once", ".data.once", "__tracepoint_str"].iter().any(|known| section.starts_with(known))
 }
 
 impl Change {
@@ -402,6 +405,12 @@ impl Change {
             }
         }
         Ok(())
+    }
+
+    /// What the change brings under this name, if the kernel does not have it.
+    pub fn brings(&self, name: &str) -> Option<usize> {
+        let brought = self.data.iter().filter(|(_, fate)| **fate == Fate::Brought).map(|(thing, _)| thing);
+        self.new.iter().chain(brought).copied().find(|&thing| self.after.symbols[thing].name == name)
     }
 
     /// How far before a function its own bytes start.

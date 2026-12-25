@@ -44,6 +44,8 @@ message Report {
   Move last = 7;
   // The id of this boot of the kernel, which a hibernation leaves as it was.
   string boot = 8;
+  // The kernel's own flags for what went wrong in it since it started, as /proc/sys/kernel/tainted has them.
+  uint64 tainted = 9;
 }
 
 message Fix {

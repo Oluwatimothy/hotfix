@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
-use hotfix_fix::{Commit, Fix, Function, Manifest, Module, part_of};
+use hotfix_fix::{Commit, Fix, Function, Import, Manifest, Module, part_of};
 
 pub use history::History;
 pub use kernel::Kernel;
@@ -33,7 +33,8 @@ pub use refusal::Refusal;
 pub use tree::{Tree, files_in};
 
 use change::Change;
-use emit::{Emitted, Emitter, Imports, Pair};
+use emit::{Emitted, Emitter, Imports, Pair, Shared};
+use history::{Since, unknown_names};
 use refusal::refuse;
 use tree::Unit;
 
@@ -47,6 +48,9 @@ pub struct Patch {
 /// A kernel to make fixes for.
 pub struct Forge {
     pub kernel: Kernel,
+    /// The most of the kernel's files to compile for one fix. A change to a header may take thousands: whoever cannot
+    /// wait for that gets [`TooMuch`] instead.
+    pub most: usize,
     tree: Tree,
     /// The kernel's files as this compiler makes them, kept from one fix to the next.
     before: PathBuf,
@@ -55,6 +59,18 @@ pub struct Forge {
     engine: Module,
     engine_code: Vec<u8>,
 }
+
+/// A change that goes into more of the kernel's files than the forge was allowed to compile.
+#[derive(Clone, Copy, Debug)]
+pub struct TooMuch(pub usize);
+
+impl std::fmt::Display for TooMuch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} files would have to be compiled", self.0)
+    }
+}
+
+impl std::error::Error for TooMuch {}
 
 /// What a fix would be made of, before anything is written.
 struct Changes(Vec<Change>);
@@ -73,7 +89,7 @@ impl Forge {
         let before = tree.built.parent().context("the tree is at the root")?.join("before");
         fs::create_dir_all(&before)?;
         let (engine, engine_code) = module::engine(&tree, &kernel)?;
-        Ok(Self { kernel, tree, before, making: Mutex::new(()), engine, engine_code })
+        Ok(Self { kernel, most: usize::MAX, tree, before, making: Mutex::new(()), engine, engine_code })
     }
 
     /// Makes a fix named `name` of `patches`, which are made in their order.
@@ -124,32 +140,50 @@ impl Forge {
         format!("hf_{}", &part_of(from.join("\0").as_bytes()).sha256[..16])
     }
 
-    /// Makes a fix of `patch` and what it cannot be made without, out of the `earlier` changes to the same files: as few
-    /// of the latest of them as it takes for it to apply and to compile.
+    /// Makes a fix of `patch` and what it cannot be made without, out of `history` since the kernel's release: as few of
+    /// the latest changes to the same files as it takes for it to apply and to compile, and whichever changes brought
+    /// the names it does not compile without.
     ///
     /// # Errors
     ///
-    /// As [`Forge::forge`]. When not even all of the earlier changes will do, with why the first try did not.
-    pub fn forge_after(&self, name: &str, patch: &Patch, earlier: &[Patch], probe: Option<Vec<u8>>) -> Result<Fix> {
+    /// As [`Forge::forge`]. When nothing before it will do, with why the first try did not.
+    pub fn forge_after(&self, name: &str, patch: &Patch, history: &History, probe: Option<Vec<u8>>) -> Result<Fix> {
+        let since = Since::new(history, &self.kernel.id.release, &patch.commit.id)?;
+        let earlier = since.to(&files_in(&patch.text))?;
+        let mut brought = Vec::<Patch>::new();
         let mut why = None;
         for from in (0..=earlier.len()).rev() {
-            let mut patches = earlier[from..].to_vec();
-            patches.iter_mut().for_each(|patch| patch.commit.needed = true);
-            patches.push(patch.clone());
-            if !self.tree.applies(&patches.iter().map(|patch| patch.text.as_str()).collect::<Vec<_>>())? {
-                continue;
-            }
-            match self.forge(name, &patches, probe.clone()) {
-                Err(error) if matches!(error.downcast_ref(), Some(Refusal::DoesNotCompile(_))) => {
-                    why.get_or_insert(error);
+            loop {
+                let patches = since.in_order(earlier[from..].iter().chain(&brought), patch);
+                if !self.tree.applies(&patches.iter().map(|patch| patch.text.as_str()).collect::<Vec<_>>())? {
+                    break;
                 }
-                done => return done,
+                let error = match self.forge(name, &patches, probe.clone()) {
+                    Err(error) if matches!(error.downcast_ref(), Some(Refusal::DoesNotCompile(_))) => error,
+                    done => return done,
+                };
+                let missing = since.that_brought(&unknown_names(&error.to_string()), &patches)?;
+                why.get_or_insert(error);
+                let Some(missing) = missing else { break };
+                brought.extend(self.with_its_needs(&since, missing)?);
             }
         }
         match why {
             Some(error) => Err(error),
             None => refuse!(DoesNotApply, "nor with the {} changes before it to the same files", earlier.len()),
         }
+    }
+
+    /// A change, and as few of the latest ones before it to the same files as it takes for it to apply.
+    fn with_its_needs(&self, since: &Since<'_>, patch: Patch) -> Result<Vec<Patch>> {
+        let earlier = since.before(&patch)?;
+        for from in (0..=earlier.len()).rev() {
+            let patches = since.in_order(&earlier[from..], &patch);
+            if self.tree.applies(&patches.iter().map(|patch| patch.text.as_str()).collect::<Vec<_>>())? {
+                return Ok(patches);
+            }
+        }
+        Ok(vec![patch])
     }
 
     /// Whether any of the files that `patch` changes goes into this kernel.
@@ -184,6 +218,10 @@ impl Forge {
         }
         if let Some(file) = unused {
             refuse!(NotOnlyC, "{file}");
+        }
+
+        if units.len() > self.most {
+            return Err(TooMuch(units.len()).into());
         }
 
         let out = changed.place.path().join("out");
@@ -240,11 +278,11 @@ impl Forge {
     }
 
     fn emit(&self, changes: &Changes, imports: &mut Imports) -> Result<(Vec<Emitted>, Vec<String>)> {
-        let (also, elsewhere) = changes.shared(&self.kernel)?;
+        let (also, shared) = changes.shared(&self.kernel)?;
         let (mut emitted, mut files) = (Vec::new(), Vec::new());
         for (number, (change, also)) in changes.0.iter().zip(&also).enumerate() {
             let needs = change.needs(also)?;
-            let one = Emitter::new(&self.kernel, change, imports, &elsewhere, number)?.emit(&needs)?;
+            let one = Emitter::new(&self.kernel, change, imports, &shared, number)?.emit(&needs)?;
             emitted.push(one);
             files.push(change.unit.source.clone());
         }
@@ -253,11 +291,10 @@ impl Forge {
 }
 
 impl Changes {
-    /// The new functions that one file brings and another uses: for each file what it has to bring for others, and
-    /// their names.
-    fn shared(&self, kernel: &Kernel) -> Result<(Vec<BTreeSet<usize>>, BTreeSet<String>)> {
+    /// What the units use of each other: for each what it has to bring for others, and all that is so used.
+    fn shared(&self, kernel: &Kernel) -> Result<(Vec<BTreeSet<usize>>, Shared)> {
         let mut also = vec![BTreeSet::new(); self.0.len()];
-        let mut names = BTreeSet::new();
+        let mut shared = Shared::default();
         loop {
             let mut wanted = BTreeSet::new();
             for (change, also) in self.0.iter().zip(&also) {
@@ -270,20 +307,22 @@ impl Changes {
                     }
                 }
             }
-            wanted.retain(|name| !names.contains(name));
+            wanted.retain(|name| !shared.brought.contains(name) && !shared.opened.contains_key(name));
             if wanted.is_empty() {
-                return Ok((also, names));
+                return Ok((also, shared));
             }
             for name in wanted {
-                let brings = self.0.iter().enumerate().find_map(|(at, change)| {
-                    let is_it = |thing: &usize| change.after.symbols[*thing].name == name;
-                    change.new.iter().copied().find(is_it).or_else(|| change.data.keys().copied().find(is_it)).map(|thing| (at, thing))
-                });
-                let Some((at, thing)) = brings else {
-                    refuse!(NotTheRunningCode, "the changed code uses {name}, which this kernel does not have");
+                if let Some((at, thing)) = self.0.iter().enumerate().find_map(|(at, change)| Some((at, change.brings(&name)?))) {
+                    also[at].insert(thing);
+                    shared.brought.insert(name);
+                    continue;
+                }
+                /* Nobody brings it and it compiles, so the kernel has it, for one file alone until now. */
+                let mut there = kernel.all(&name);
+                let (Some(symbol), None) = (there.next(), there.next()) else {
+                    refuse!(NotTheRunningCode, "the changed code uses {name}, which this kernel does not have, or has more than one of");
                 };
-                also[at].insert(thing);
-                names.insert(name);
+                shared.opened.insert(name, Import { address: symbol.address, moves: !symbol.absolute });
             }
         }
     }

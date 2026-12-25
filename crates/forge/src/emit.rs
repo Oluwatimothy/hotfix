@@ -14,6 +14,15 @@ use crate::objects::{Code, Kind, Object, Reloc, Target, branch};
 use crate::refusal::refuse;
 use crate::running::{self, Found};
 
+/// What the units of a fix have of each other.
+#[derive(Default)]
+pub struct Shared {
+    /// What one of them brings and another uses.
+    pub brought: BTreeSet<String>,
+    /// What was one file's own, and is not any more now that others use it. The kernel has it.
+    pub opened: BTreeMap<String, Import>,
+}
+
 /// What a fix uses of the kernel, by a name that is one thing's alone.
 #[derive(Default)]
 pub struct Imports(pub BTreeMap<String, Import>);
@@ -65,8 +74,8 @@ pub struct Emitter<'fix> {
     kernel: &'fix Kernel,
     change: &'fix Change,
     imports: &'fix mut Imports,
-    /// Functions that other units of the fix bring, by name.
-    elsewhere: &'fix BTreeSet<String>,
+    /// What this unit takes from others.
+    shared: &'fix Shared,
     /// What tells this unit's symbols from another's.
     number: usize,
     before_tables: Tables,
@@ -77,6 +86,7 @@ pub struct Emitter<'fix> {
     out: write::Object<'static>,
     placed: HashMap<usize, (SymbolId, SectionId, u64)>,
     strings: HashMap<usize, SymbolId>,
+    aside: HashMap<u64, (SymbolId, u64)>,
     imported: HashMap<String, SymbolId>,
     sections: HashMap<String, SectionId>,
     constants: Vec<Constant>,
@@ -89,12 +99,12 @@ fn plain(flags: elf::SectionFlags) -> SectionFlags {
 }
 
 impl<'fix> Emitter<'fix> {
-    pub fn new(kernel: &'fix Kernel, change: &'fix Change, imports: &'fix mut Imports, elsewhere: &'fix BTreeSet<String>, number: usize) -> Result<Self> {
+    pub fn new(kernel: &'fix Kernel, change: &'fix Change, imports: &'fix mut Imports, shared: &'fix Shared, number: usize) -> Result<Self> {
         Ok(Self {
             kernel,
             change,
             imports,
-            elsewhere,
+            shared,
             number,
             before_tables: Tables::read(&change.before)?,
             tables: Tables::read(&change.after)?,
@@ -102,6 +112,7 @@ impl<'fix> Emitter<'fix> {
             out: write::Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little),
             placed: HashMap::new(),
             strings: HashMap::new(),
+            aside: HashMap::new(),
             imported: HashMap::new(),
             sections: HashMap::new(),
             constants: Vec::new(),
@@ -215,7 +226,7 @@ impl<'fix> Emitter<'fix> {
     }
 
     fn import_named(&mut self, name: &str) -> Result<SymbolId> {
-        if self.elsewhere.contains(name) {
+        if self.shared.brought.contains(name) {
             if let Some(&known) = self.imported.get(name) {
                 return Ok(known);
             }
@@ -223,10 +234,10 @@ impl<'fix> Emitter<'fix> {
             self.imported.insert(name.to_owned(), symbol);
             return Ok(symbol);
         }
-        let Some(there) = self.kernel.global(name) else {
+        let there = self.kernel.global(name).map(|there| Import { address: there.address, moves: !there.absolute });
+        let Some(import) = there.or_else(|| self.shared.opened.get(name).cloned()) else {
             refuse!(NotTheRunningCode, "the changed code uses {name}, which this kernel does not have");
         };
-        let import = Import { address: there.address, moves: !there.absolute };
         /* The kernel turns a static call into a plain one where it knows whose it is, so its key comes along. */
         if let Some(call) = name.strip_prefix("__SCT__") {
             self.import_named(&format!("__SCK__{call}"))?;
@@ -320,11 +331,30 @@ impl<'fix> Emitter<'fix> {
         let into = self.section(".altinstr_replacement", section.flags);
         let bytes = &section.data[usize::try_from(from)?..usize::try_from(from + length)?];
         let offset = self.out.append_section_data(into, bytes, 1);
+        let code = section.code(from, length)?;
         for reloc in section.relocs_in(from, from + length) {
-            let to = self.point(after, reloc, None, true)?;
+            let to = self.point(after, reloc, Some(&code), true)?;
             self.relocate(into, offset + (reloc.at - from), reloc.kind, to)?;
         }
         Ok((self.out.section_symbol(into), i64::try_from(offset)?))
+    }
+
+    /// Brings instructions that are set aside, once for all that use them.
+    fn set_aside(&mut self, after: &Object, section: usize, from: u64, code: &Code) -> Result<(SymbolId, u64)> {
+        if let Some(&known) = self.aside.get(&from) {
+            return Ok(known);
+        }
+        let whole = &after.sections[section];
+        let to = from + code.length();
+        let into = self.section(&whole.name, whole.flags);
+        let now = self.out.append_section_data(into, &whole.data[usize::try_from(from)?..usize::try_from(to)?], 1);
+        let known = (self.out.section_symbol(into), now);
+        self.aside.insert(from, known);
+        for reloc in whole.relocs_in(from, to) {
+            let to = self.point(after, reloc, Some(code), false)?;
+            self.relocate(into, now + (reloc.at - from), reloc.kind, to)?;
+        }
+        Ok(known)
     }
 
     fn constant(&mut self, table: &str, reloc: &Reloc) -> Result<()> {
@@ -373,6 +403,10 @@ impl<'fix> Emitter<'fix> {
             return Ok((symbol, reloc.addend + i64::try_from(named.offset)?));
         }
         let (_, offset) = after.aim(reloc, code)?;
+        if let Some((from, instructions)) = after.aside(section, offset)? {
+            let (symbol, now) = self.set_aside(after, section, from, &instructions)?;
+            return Ok((symbol, reloc.addend + i64::try_from(named.offset)? - i64::try_from(from)? + i64::try_from(now)?));
+        }
         let Some(thing) = after.thing_meant(section, offset) else {
             refuse!(Unknown, "{} is used where nothing has a name", after.sections[section].name);
         };
@@ -380,10 +414,15 @@ impl<'fix> Emitter<'fix> {
         let addend = reloc.addend + i64::try_from(named.offset)? - i64::try_from(symbol.offset)?;
         let calls = || code.and_then(|code| code.holding(reloc.at)).is_some_and(|instruction| branch(instruction).is_some());
         let within = symbol.name.ends_with(".cold") || self.change.new.contains(&thing) || symbol.kind != Kind::Function;
-        if let Some(&(placed, ..)) = self.placed.get(&thing)
+        if let Some(&(placed, into, start)) = self.placed.get(&thing)
             && (within || about || calls())
         {
-            return Ok((placed, addend));
+            /* Said the way the compiler said it: to the kernel's checker, a jump into a function that names it is a
+             * call of it, and one that names the section is a jump. */
+            return Ok(match named.kind {
+                Kind::Section => (self.out.section_symbol(into), addend + i64::try_from(start)?),
+                _ => (placed, addend),
+            });
         }
         let before = match self.change.data.get(&thing) {
             Some(Fate::Kept(before)) => Some(*before),

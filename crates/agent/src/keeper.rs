@@ -263,6 +263,7 @@ impl Keeper {
                 inside: last.inside,
             }),
             boot: self.boot.clone(),
+            tainted: fs::read_to_string("/proc/sys/kernel/tainted").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0),
         }
     }
 }

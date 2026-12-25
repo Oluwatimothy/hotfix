@@ -72,6 +72,12 @@ impl Section {
         self.flags.intersects(elf::SHF_MERGE)
     }
 
+    /// The instructions between two offsets.
+    pub fn code(&self, from: u64, length: u64) -> Result<Code> {
+        let bytes = self.data.get(usize::try_from(from)?..usize::try_from(from + length)?).context("no code is there")?;
+        Ok(Code::read(bytes, from))
+    }
+
     /// The relocations between two offsets.
     pub fn relocs_in(&self, from: u64, to: u64) -> &[Reloc] {
         let first = self.relocs.partition_point(|reloc| reloc.at < from);
@@ -111,6 +117,10 @@ impl Code {
         Self { instructions }
     }
 
+    pub fn length(&self) -> u64 {
+        self.instructions.iter().map(|(_, instruction)| instruction.len() as u64).sum()
+    }
+
     pub fn holding(&self, at: u64) -> Option<&Instruction> {
         let index = self.instructions.partition_point(|(ip, _)| *ip <= at).checked_sub(1)?;
         Some(&self.instructions[index].1)
@@ -134,9 +144,14 @@ pub enum Target {
     Named(String, i64),
     /// A string or a constant, told by what it holds.
     Holds(Vec<u8>),
+    /// A few instructions set aside, which the kernel's own patching makes sure are never run.
+    Aside(Vec<u8>, Vec<(u64, Target)>),
     /// Somewhere in a section that names nothing there.
     Unnamed(String, i64),
 }
+
+/// Where the test for a processor's feature is that code makes until the kernel has written the answer into it.
+const ASIDE: &str = ".altinstr_aux";
 
 #[derive(Debug)]
 pub struct Object {
@@ -296,6 +311,19 @@ impl Object {
         })
     }
 
+    /// The instructions set aside at a place, up to the jump back: where they start, and they themselves.
+    pub fn aside(&self, section: usize, offset: i64) -> Result<Option<(u64, Code)>> {
+        let kept = &self.sections[section];
+        if kept.name != ASIDE {
+            return Ok(None);
+        }
+        let from = u64::try_from(offset)?;
+        let mut code = Code::read(kept.data.get(usize::try_from(from)?..).context("nothing is set aside there")?, from);
+        let last = code.instructions.iter().position(|(_, instruction)| instruction.flow_control() == FlowControl::UnconditionalBranch);
+        code.instructions.truncate(last.context("what is set aside does not come back")? + 1);
+        Ok(Some((from, code)))
+    }
+
     /// What a relocation points at, by content or by the name `named` gives it.
     pub fn target(&self, reloc: &Reloc, code: Option<&Code>, named: &dyn Fn(usize) -> String) -> Result<Target> {
         let (place, offset) = self.aim(reloc, code)?;
@@ -315,6 +343,17 @@ impl Object {
                 rest.len().min(usize::try_from(kept.align)?)
             };
             return Ok(Target::Holds(rest[..length].to_vec()));
+        }
+        if let Some((from, code)) = self.aside(section, offset)? {
+            let to = from + code.length();
+            let mut bytes = kept.data[usize::try_from(from)?..usize::try_from(to)?].to_vec();
+            let mut points = Vec::new();
+            for reloc in kept.relocs_in(from, to) {
+                let at = usize::try_from(reloc.at - from)?;
+                bytes[at..at + usize::try_from(width(reloc.kind).context("a relocation of an unknown kind")?)?].fill(0);
+                points.push((reloc.at - from, self.target(reloc, Some(&code), named)?));
+            }
+            return Ok(Target::Aside(bytes, points));
         }
         if let Some(thing) = self.thing_meant(section, offset) {
             let symbol = &self.symbols[thing];

@@ -20,6 +20,8 @@ const AT_A_HOOK: Duration = Duration::from_secs(3);
 /// What a sleeping machine was ordered comes with its configuration as it wakes, which init hands over at the same time
 /// as it tells of the wake. This is how long the one is waited for once the other is there.
 const CONFIGURED_WITHIN: Duration = Duration::from_millis(25);
+/// An order can come right after the agent started, ahead of its configuration, which says whom to trust.
+const TRUSTED_WITHIN: Duration = Duration::from_secs(5);
 const AGAIN_FIRST: Duration = Duration::from_secs(1);
 const AGAIN_LAST: Duration = Duration::from_secs(30);
 const MOST: usize = 64 << 20;
@@ -87,6 +89,10 @@ impl Guest for Service {
 impl Agent for Service {
     async fn settle(&self, request: Request<Order>) -> Result<Response<Report>, Status> {
         let order = request.into_inner();
+        let mut configured = self.configured.subscribe();
+        if tokio::time::timeout(TRUSTED_WITHIN, configured.wait_for(Option::is_some)).await.is_err() {
+            return Err(Status::unavailable("the agent has not been configured yet"));
+        }
         let report = self.with(move |keeper| {
             keeper.take(order)?;
             keeper.settle(Duration::from_secs(60));
