@@ -1,0 +1,25 @@
+#!/bin/bash
+# setup/agent IMAGE
+#
+# Builds the agent as an image of nothing but itself, pushes it as IMAGE (such as registry.example/hotfix-agent:1), and
+# prints what a cluster.toml needs for virtax to bring it to the machines that are to have it.
+#
+# Needs docker, and Rust with the target x86_64-unknown-linux-musl.
+set -euo pipefail
+[ $# = 1 ] || { sed -n '2s/^# /usage: /p' "$0" >&2; exit 2; }
+cd "$(dirname "$0")/.."
+target=x86_64-unknown-linux-musl
+cargo build --quiet --release --target "$target" --target-dir target/musl -p hotfix-agent --bin hotfix-agent
+docker build --quiet --tag "$1" --file - "target/musl/$target/release" > /dev/null <<'IMAGE'
+FROM scratch
+COPY hotfix-agent /hotfix-agent
+IMAGE
+docker push --quiet "$1" > /dev/null
+cat <<TOML
+[[cluster.guest_services]]
+name = "hotfix"
+image = "$1"
+command = ["/hotfix-agent", "/var/lib/hotfix"]
+hooks = ["before-capture", "after-start-from-point", "after-wake"]
+keeps = "/var/lib/hotfix"
+TOML

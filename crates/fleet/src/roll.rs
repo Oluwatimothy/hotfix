@@ -177,9 +177,8 @@ impl Fleet {
         let (awake, asleep) = machines.into_iter().partition::<Vec<_>, _>(|machine| machine.phase == Phase::Running);
         let (awake, asleep) =
             tokio::join!(self.see_all(awake, wanted, Go::Meet, None), self.see_all(asleep, wanted, Go::Look, None));
-        let to_change = |seen: Vec<Seen>| {
-            seen.into_iter().partition::<Vec<_>, _>(|seen| matches!(seen.standing, Standing::Not(_)))
-        };
+        let to_change =
+            |seen: Vec<Seen>| seen.into_iter().partition::<Vec<_>, _>(|seen| matches!(seen.standing, Standing::Not(_)));
         let ((mut awake, mut done), (mut asleep, also_done)) = (to_change(awake), to_change(asleep));
         done.extend(also_done);
         for seen in &done {

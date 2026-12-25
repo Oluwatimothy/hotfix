@@ -16,8 +16,9 @@ message Order {
   uint64 number = 1;
   // The fixes. Those made for another kernel than the machine's are not for it.
   repeated Ordered fixes = 2;
-  // The files of fixes the machine may not have yet.
-  repeated bytes files = 3;
+  // The files of fixes the machine may not have yet: each after its length as four bytes, the lowest first, and all of
+  // them in one zstd frame. The engine is in every one of them, and here in one place.
+  bytes files = 3;
   // How long to try for, in milliseconds, before a task inside a function that is to change is taken to stay there.
   uint32 wait = 4;
 }

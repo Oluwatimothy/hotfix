@@ -14,7 +14,7 @@ use hotfix_fix::{Fix, Kernel, Trust};
 use prost::Message;
 
 use crate::proto::{self, Order, Probe, Report};
-use crate::{Config, engine, kernel};
+use crate::{Config, engine, kernel, unpack};
 
 const PROBE_MOST: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(1);
@@ -107,7 +107,7 @@ impl Keeper {
             return Ok(());
         }
         let mut brought = Vec::new();
-        for file in std::mem::take(&mut order.files) {
+        for file in unpack(&std::mem::take(&mut order.files))? {
             let fix = Fix::open(&file, &self.trust)?;
             if fix.manifest.kernel == self.kernel {
                 brought.push((file, fix));
@@ -122,7 +122,20 @@ impl Keeper {
             /* The kernel can be fixed all the same. Only the next one that starts will have to be told. */
             println!("the order cannot be kept in {}: {error:#}", self.place.display());
         }
+        self.tidy();
         Ok(())
+    }
+
+    /// Takes the files of fixes that are no longer ordered off the machine's disk.
+    fn tidy(&self) {
+        let wanted = self.wanted();
+        for entry in fs::read_dir(&self.place).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let is_fix = path.extension().is_some_and(|extension| extension == "hotfix");
+            if is_fix && !wanted.iter().any(|id| path.file_stem().is_some_and(|stem| stem == id.as_str())) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 
     /// Writes a file so that it is there whole or not at all, whenever the machine stops.
@@ -340,7 +353,8 @@ mod tests {
 
     fn order(number: u64, fixes: &[(&str, &str)], files: Vec<Vec<u8>>) -> Order {
         let fixes = fixes.iter().map(|(id, build_id)| Ordered { id: (*id).into(), build_id: (*build_id).into() }).collect();
-        Order { number, fixes, files, wait: 0 }
+        let raw = files.iter().flat_map(|file| [&(file.len() as u32).to_le_bytes(), &file[..]].concat()).collect::<Vec<_>>();
+        Order { number, fixes, files: zstd::encode_all(&raw[..], 3).unwrap_or_default(), wait: 0 }
     }
 
     fn config(key: &Key) -> String {
@@ -362,6 +376,21 @@ mod tests {
         let mut newer = Keeper::on(place.path(), kernel("bb"), String::new());
         newer.configure(&config(&key))?;
         assert_eq!(newer.lacks(), ["hf_2"], "a machine that started with another kernel needs that one's fix");
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_no_files_of_what_is_no_longer_ordered() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let there = |id: &str| place.path().join(format!("{id}.hotfix")).exists();
+        let mut keeper = Keeper::on(place.path(), kernel("aa"), String::new());
+        keeper.configure(&config(&key))?;
+        keeper.take(order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        assert!(there("hf_1"));
+        keeper.take(order(6, &[("hf_2", "aa")], vec![fix("hf_2", "aa", &key)?]))?;
+        assert!(there("hf_2") && !there("hf_1"));
+        keeper.take(order(7, &[("hf_1", "aa")], vec![]))?;
+        assert!(keeper.lacks().is_empty(), "it has it in its memory for as long as it runs");
         Ok(())
     }
 

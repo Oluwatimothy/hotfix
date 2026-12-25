@@ -52,7 +52,7 @@
 #include "hotfix.h"
 
 #define ENGINE 1
-#define SAYS_MOST 4096		/* the longest move that can be asked for */
+#define SAYS_MOST 65536		/* the longest move that can be asked for */
 #define WAIT_MOST 60000		/* ms */
 #define NAMED_MOST 8		/* tasks in the way that are named */
 #define KEPT_MOST 512		/* tasks kept at the door at a time */
@@ -345,12 +345,9 @@ static int write_all(struct move *move)
 static int stopped(void *data)
 {
 	struct move *move = data;
-	ktime_t began;
 
 	if (atomic_inc_return(&move->arrived) == 1) {
-		began = ktime_get();
 		move->result = write_all(move);
-		move->stopped_ns = ktime_to_ns(ktime_sub(ktime_get(), began));
 		smp_store_release(&move->done, 1);
 	} else {
 		while (!smp_load_acquire(&move->done))
@@ -363,11 +360,17 @@ static int stopped(void *data)
 
 static int stop_and_write(struct move *move)
 {
+	ktime_t began;
+
 	atomic_set(&move->arrived, 0);
 	move->done = 0;
 	cpus_read_lock();
 	mutex_lock(&text_mutex);
+	/* A processor stands still from when it is told to until the last of them
+	 * is through. From here to there is a little longer than any of them did. */
+	began = ktime_get();
 	stop_machine_cpuslocked(stopped, move, cpu_online_mask);
+	move->stopped_ns = max(move->stopped_ns, ktime_to_ns(ktime_sub(ktime_get(), began)));
 	mutex_unlock(&text_mutex);
 	cpus_read_unlock();
 	return move->result;

@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = ["service"]
 # What the machine's side needs. Without it this is only the protocol.
-service = ["dep:rustix", "dep:tokio", "dep:tokio-stream", "tonic/transport", "tonic/router"]
+service = ["dep:rustix", "dep:ruzstd", "dep:tokio", "dep:tokio-stream", "tonic/transport", "tonic/router"]
 
 [[bin]]
 name = "hotfix-agent"
@@ -32,6 +32,7 @@ prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rustix = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-stream = { workspace = true, optional = true }
 tonic.workspace = true
@@ -43,6 +44,7 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

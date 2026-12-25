@@ -104,10 +104,7 @@ fn main() -> Result<ExitCode> {
     turns.sum("one after the other");
     sleep(Duration::from_secs(2));
     println!("{} fixes of {} functions are in force together", together.len(), taken.len());
-    /* A line for the engine holds only so much. */
-    for some in together.chunks(100) {
-        turns.turn(&[], some, "all off")?;
-    }
+    turns.turn(&[], &together, "all off")?;
     wrong += turns.wrong;
     turns.sum("all of them out");
     Ok(if wrong == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })

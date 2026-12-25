@@ -103,9 +103,19 @@ impl Wanted {
         let fixes = self
             .for_kernel(build_id)
             .map(|one| Ordered { id: one.manifest.id.clone(), build_id: one.manifest.kernel.build_id.clone() });
-        let files = self.for_kernel(build_id).filter(|one| !has(&one.manifest.id)).map(|one| one.file.to_vec());
-        Order { number, fixes: fixes.collect(), files: files.collect(), wait: 0 }
+        let files = self.for_kernel(build_id).filter(|one| !has(&one.manifest.id)).map(|one| &*one.file);
+        Order { number, fixes: fixes.collect(), files: pack(files), wait: 0 }
     }
+}
+
+/// The files as an order has them.
+fn pack<'files>(files: impl Iterator<Item = &'files Vec<u8>>) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for file in files {
+        raw.extend(u32::try_from(file.len()).expect("a fix has a size that was checked").to_le_bytes());
+        raw.extend(file);
+    }
+    if raw.is_empty() { raw } else { zstd::bulk::compress(&raw, 3).expect("memory can be written to") }
 }
 
 #[cfg(test)]
@@ -138,7 +148,7 @@ mod tests {
         let wanted = Wanted::of(vec![one("hf_1", "keys", "aa", 1), one("hf_2", "keys", "bb", 1), one("hf_3", "pipe", "aa", 2)])?;
         let order = wanted.order(9, Some("aa"), |id| id == "hf_1");
         assert_eq!(order.fixes.iter().map(|fix| &*fix.id).collect::<Vec<_>>(), ["hf_1", "hf_3"]);
-        assert_eq!(order.files, [b"hf_3".to_vec()], "it has the other");
+        assert_eq!(zstd::bulk::decompress(&order.files, 99)?, b"\x04\0\0\0hf_3", "it has the other");
         assert_eq!(wanted.order(9, None, |_| false).fixes.len(), 3, "whichever kernel it turns out to have");
         assert_eq!(wanted.not_made_for("bb").into_iter().collect::<Vec<_>>(), ["pipe"]);
         assert_ne!(wanted.mark("aa"), wanted.mark("bb"));

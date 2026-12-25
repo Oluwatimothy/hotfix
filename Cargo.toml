@@ -22,6 +22,7 @@ gimli = { version = "0.34", default-features = false, features = ["read", "std"]
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 prost = "0.14"
 protox = "0.10"
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["system", "fs"] }
 object = { version = "0.41", features = ["write"] }
 serde = { version = "1", features = ["derive", "rc"] }
@@ -32,6 +33,7 @@ tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
 virtax = { version = "0.1.21", features = ["tool"] }
 virtax-client = "0.1.21"
+zstd = { version = "0.13", default-features = false }
 tonic = { version = "0.14", default-features = false, features = ["codegen"] }
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"

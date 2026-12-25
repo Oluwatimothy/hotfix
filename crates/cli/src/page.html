@@ -77,7 +77,7 @@ function says(board, machines) {
 function halted(board) {
   const hurt = Object.values(board.machines).find(machine => machine.standing === "hurt");
   const bad = board.rehearsals.find(one => !one.well);
-  const how = hurt ? `${hurt.name}: ${hurt.why}. ` : bad ? `On a copy of ${board.machines[bad.of]?.name || bad.of}: ${bad.how}. ` : "";
+  const how = hurt ? `${hurt.name}: ${hurt.why}. ` : bad ? `On a copy of ${board.machines[bad.of]?.name || bad.of}, ${bad.how.replace(/^(hurt|not as wanted): /, "")}. ` : "";
   return `${how}Nothing more is changed until the directory is.`;
 }
 

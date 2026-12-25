@@ -1,0 +1,33 @@
+#!/bin/bash
+# setup/kernel VERSION DIRECTORY
+#
+# Builds the kernel that virtax VERSION (such as 0.1.21) starts its machines with, once more and into DIRECTORY. virtax
+# pins what its build must make, so this is that kernel to the last byte: what is found out about this one holds for
+# the one that runs. Then fetches the history of that kernel's stable branch, which fixes are taken from.
+#
+# Needs git, docker, make, gcc, bison, flex, libelf and libssl to build with, 12 GB of disk, and some minutes.
+set -euo pipefail
+[ $# = 2 ] || { sed -n '2s/^# /usage: /p' "$0" >&2; exit 2; }
+version=$1
+mkdir -p "$2"; to=$(cd "$2" && pwd)
+
+[ -d "$to/virtax" ] || git clone --quiet --depth 1 --branch "v$version" https://github.com/boxd-sh/virtax "$to/virtax"
+"$to/virtax/guest/linux/build" "$to/built" x86-64
+
+tree=$(echo "$to"/built/linux-*/)
+release=$(cat "$tree/include/config/kernel.release")
+# The builder's image is named after what went into it, which the build has written down.
+builder=virtax-guest-linux-builder:$(awk '$1 == "builder" { print substr($2, 1, 16) }' "$to/built/bzImage.from")
+docker image inspect "$builder" > /dev/null
+
+if [ ! -d "$to/linux" ]; then
+	git clone --quiet --bare --single-branch --branch "linux-${release%.*}.y" --shallow-exclude "v${release%.*}" \
+		https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$to/linux"
+fi
+
+cat > "$to/env" <<ENV
+export HOTFIX_KERNEL=${tree%/}
+export HOTFIX_BUILDER=$builder
+export HOTFIX_LINUX=$to/linux
+ENV
+echo "Linux $release as virtax $version has it. To forge for it: . $to/env"

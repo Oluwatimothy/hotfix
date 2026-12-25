@@ -152,7 +152,9 @@ impl Fleet {
         } else {
             let done = match seen.machine.phase {
                 /* What is set on a machine as it comes out of a point or out of its sleep may never reach it. */
-                phase if phase != seen.machine.wanted => Ok(Standing::Not(format!("it is to be {} in a moment", seen.machine.wanted))),
+                phase if phase != seen.machine.wanted => {
+                    Ok(Standing::Not(format!("it is to be {} in a moment", seen.machine.wanted)))
+                }
                 Phase::Running => self.running(&mut seen, wanted, go).await,
                 Phase::Hibernated if go == Go::Wake => self.woken(&mut seen, wanted).await,
                 _ => self.asleep(&mut seen, wanted, go).await,
