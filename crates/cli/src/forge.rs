@@ -27,6 +27,7 @@ fn patch(history: Option<&History>, change: &str) -> Result<Patch> {
 pub fn forge(args: &ForgeArgs) -> Result<ExitCode> {
     let key = keys::read()?;
     let begun = Instant::now();
+    fs::create_dir_all(&args.out).with_context(|| args.out.display().to_string())?;
     let history = args.linux.as_deref().map(History::at);
     let patches = args.changes.iter().map(|change| patch(history.as_ref(), change)).collect::<Result<Vec<_>>>()?;
     let probe = args.probe.as_ref().map(fs::read).transpose().context("the test cannot be read")?;
@@ -52,7 +53,9 @@ pub fn forge(args: &ForgeArgs) -> Result<ExitCode> {
         }
     };
     let file = args.out.join(format!("{}-{}.hotfix", args.name, &fix.manifest.kernel.build_id[..12]));
-    fs::write(&file, fix.seal(&key)?).with_context(|| file.display().to_string())?;
+    /* Somebody may be keeping a fleet as this directory says, and is never to find half a file. */
+    let half = file.with_extension("half");
+    fs::write(&half, fix.seal(&key)?).and_then(|()| fs::rename(&half, &file)).with_context(|| file.display().to_string())?;
     describe(&fix.manifest);
     eprintln!("forged {} in {:.1} s", file.display(), begun.elapsed().as_secs_f64());
     Ok(ExitCode::SUCCESS)

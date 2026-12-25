@@ -225,19 +225,37 @@ pub fn disagreement(before: &[u8], after: &[u8]) -> Result<Option<String>> {
 fn difference(before: &Types, after: &Types) -> Option<String> {
     before.iter().find_map(|(name, old)| {
         let new = after.get(name)?;
+        if name.starts_with("enum ") {
+            return renumbered(name, old, new);
+        }
         let was = old.difference(new).next()?;
         let is = new.difference(old).next()?;
         let (had, has) = (was.iter().collect::<BTreeSet<_>>(), is.iter().collect::<BTreeSet<_>>());
-        /* A new number in an enumeration is one that nothing in memory has yet. */
-        let gone = was.iter().find(|line| !has.contains(line));
-        if name.starts_with("enum ") && gone.is_none() {
-            return None;
-        }
-        let line = gone.or_else(|| is.iter().find(|line| !had.contains(line)))?;
-        Some(match gone {
-            Some(_) => format!("in {name}, \"{line}\" is so no longer"),
-            None => format!("in {name}, \"{line}\" is new"),
+        Some(match was.iter().find(|line| !has.contains(line)) {
+            Some(line) => format!("in {name}, \"{line}\" is so no longer"),
+            None => format!("in {name}, \"{}\" is new", is.iter().find(|line| !had.contains(line))?),
         })
+    })
+}
+
+/// The first word of an enumeration that stands for another number than it did. A word that is new or gone is one that
+/// nothing in memory was ever told by, and the compiler does not mention what a file has no use for.
+fn renumbered(name: &str, old: &BTreeSet<Vec<String>>, new: &BTreeSet<Vec<String>>) -> Option<String> {
+    let numbers = |lines: &BTreeSet<Vec<String>>| {
+        let mut numbers = BTreeMap::<String, BTreeSet<String>>::new();
+        for line in lines.iter().flatten() {
+            /* Its size has no word, and is under the empty one. */
+            let (word, number) = line.rsplit_once(" is ").unwrap_or(("", line));
+            numbers.entry(word.to_owned()).or_default().insert(number.to_owned());
+        }
+        numbers
+    };
+    let (old, new) = (numbers(old), numbers(new));
+    old.into_iter().find_map(|(word, was)| {
+        let is = new.get(&word)?;
+        let (gone, came) = (was.difference(is).next()?, is.difference(&was).next()?);
+        let word = if word.is_empty() { "its size" } else { &word };
+        Some(format!("in {name}, {word} was {gone} and now is {came}"))
     })
 }
 
@@ -284,7 +302,8 @@ mod tests {
             let more = types(&[(name, &["4 bytes", "A is 0", "B is 1", "C is 2"])]);
             let moved = types(&[(name, &["4 bytes", "A is 0", "C is 1", "B is 2"])]);
             assert_eq!(difference(&before, &more), None);
-            assert!(difference(&before, &moved).is_some());
+            assert_eq!(difference(&more, &before), None, "what is gone may only be used no more");
+            assert!(difference(&before, &moved).unwrap().contains("B was 1 and now is 2"));
         }
     }
 }

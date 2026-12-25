@@ -22,6 +22,10 @@ struct Cli {
     command: Command,
 }
 
+/// What the end of a command says to a script.
+const ENDS: &str = "Ends with 0 if every machine is as wanted, or will be once it wakes, with 1 if one is not, and with 2 \
+    if that could not be tried. Machines that there is nothing to be done for are listed as left alone, and do not count.";
+
 #[derive(Subcommand)]
 enum Command {
     /// Make the key that fixes are signed with
@@ -33,6 +37,7 @@ enum Command {
         /// The fix's file
         file: PathBuf,
     },
+    #[command(after_help = ENDS)]
     /// Have every machine's kernel run the fixes of a directory, and nothing else of ours
     Roll {
         #[command(flatten)]
@@ -88,6 +93,7 @@ enum Command {
         #[arg(long)]
         unrehearsed: bool,
     },
+    #[command(after_help = ENDS)]
     /// Show how every machine stands against the fixes of a directory, as its kernel says now
     Status {
         #[command(flatten)]

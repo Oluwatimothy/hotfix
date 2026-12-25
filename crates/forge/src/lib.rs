@@ -287,7 +287,7 @@ impl Forge {
                 refuse!(NotOnlyC, "what {} becomes, which is no C of the kernel's own", unit.source);
             }
         }
-        let mut changes = Vec::new();
+        let (mut changes, mut other) = (Vec::new(), None);
         /* One file for each that was changed tells most of what there is to refuse, long before all of them would. */
         let first =
             changed.files().iter().filter_map(|file| self.tree.units_of(file).into_iter().next()).collect::<BTreeSet<_>>();
@@ -298,15 +298,21 @@ impl Forge {
             let compared = at_once(&made, |(unit, object)| {
                 let (before, after) = (fs::read(self.kept(unit))?, fs::read(object)?);
                 fs::remove_file(object)?;
-                /* A file whose code is the same may still make or keep what now looks different to others. */
-                if let Some(what) = layout::disagreement(&before, &after)? {
-                    refuse!(Layout, "{what}");
+                let what = layout::disagreement(&before, &after)?;
+                match (change::compare(unit, objects::Object::parse(&before)?, objects::Object::parse(&after)?), what) {
+                    (Ok(Some(_)) | Err(_), Some(what)) => refuse!(Layout, "{what}"),
+                    (change, what) => Ok((change?, what)),
                 }
-                change::compare(unit, objects::Object::parse(&before)?, objects::Object::parse(&after)?)
             });
-            for change in compared {
-                changes.extend(change?);
+            for one in compared {
+                let (change, what) = one?;
+                changes.extend(change);
+                other = other.or(what);
             }
+        }
+        /* A file whose code is the same may still make or keep what now looks different to the code that is not. */
+        if let Some(what) = other.filter(|_| !changes.is_empty()) {
+            refuse!(Layout, "{what}");
         }
         for change in &changes {
             self.check_moved(change)?;

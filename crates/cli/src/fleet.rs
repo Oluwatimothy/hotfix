@@ -60,7 +60,7 @@ fn line(seen: &Seen) -> String {
     let machine = &seen.machine;
     let name = if machine.name.is_empty() { "-" } else { &machine.name };
     let how = match &seen.standing {
-        Standing::Right if seen.report.is_none() => format!("{}, with them in its memory", machine.phase),
+        Standing::Right if seen.report.is_none() => format!("{}, and as wanted in its memory", machine.phase),
         Standing::Right => {
             let report = seen.report.as_ref();
             let count = report.map_or(0, |report| report.fixes.iter().filter(|fix| fix.in_force).count());
@@ -73,7 +73,8 @@ fn line(seen: &Seen) -> String {
             format!("{count} in force{}{asleep}{}", still.unwrap_or_default(), forgets.unwrap_or_default())
         }
         Standing::Ready => {
-            format!("{}, gets them as it {}", machine.phase, if machine.phase == Phase::Stopped { "starts" } else { "wakes" })
+            let how = if machine.phase == Phase::Stopped { "starts" } else { "wakes" };
+            format!("{}, and will be as wanted once it {how}", machine.phase)
         }
         standing => standing.to_string(),
     };

@@ -86,6 +86,13 @@ fn accesses(instruction: &iced_x86::Instruction, at: u64) -> bool {
         && !is_immediate(instruction, at)
 }
 
+/// Whether data is words that end with a zero, as a string is, which nobody can do more with than read them.
+fn is_text(object: &Object, thing: usize) -> bool {
+    let is_readable = |byte: &u8| byte.is_ascii_graphic() || byte.is_ascii_whitespace();
+    let text = object.bytes(thing).split_last().filter(|(end, text)| **end == 0 && !text.is_empty());
+    object.relocs(thing).is_empty() && text.is_some_and(|(_, text)| text.iter().all(is_readable))
+}
+
 /// Whether data has the address of anything that can be told apart from another of its kind, as strings cannot.
 fn has_pointers(object: &Object, thing: usize) -> Result<bool> {
     for reloc in object.relocs(thing) {
@@ -269,7 +276,7 @@ fn data(old: &Side<'_>, new: &Side<'_>, fates: &BTreeMap<usize, Fate>) -> Result
             if after.symbols[thing].global {
                 refuse!(Data, "{name} is no longer what it was, and other files use it");
             }
-            if has_pointers(after, thing)? || is_handed_on(new, thing)? {
+            if !is_text(after, thing) && (has_pointers(after, thing)? || is_handed_on(new, thing)?) {
                 refuse!(Data, "{name} is no longer what it was, and whoever has its address goes on with the old one");
             }
             continue;
@@ -536,6 +543,14 @@ mod tests {
         for body in out {
             assert!(matches!(refused(&with("two", body), &with("2", body)), Refusal::Data(_)), "{body}");
         }
+    }
+
+    #[test]
+    fn words_may_change() {
+        let with = |text: &str| format!("void f(void) {{ static const char message[] = \"{text}\"; use(message); }}");
+        assert_eq!(change(&with("unknown device"), &with("this device is unknown")).unwrap().unwrap().replaced.len(), 1);
+        let with = |more: &str| format!("static const char codes[] = {{1, 2, {more} 0}}; void f(void) {{ use(codes); }}");
+        assert!(matches!(refused(&with(""), &with("3,")), Refusal::Data(_)), "these are numbers");
     }
 
     #[test]

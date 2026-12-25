@@ -11,8 +11,8 @@ use hotfix_fix::{Manifest, Trust};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval};
-use virtax::{Error, MachineId};
+use tokio::time::{Instant, MissedTickBehavior, interval};
+use virtax::{Error, MachineId, Phase};
 use virtax_client::api::cluster::event::What;
 use virtax_client::api::cluster::{Event, EventsRequest, changed};
 
@@ -21,6 +21,12 @@ use crate::{Fleet, Go, Halt, Manner, Rehearsed, Rolled, Said, Seen, Standing, Wa
 const LOOKS_AT_THE_DIRECTORY: Duration = Duration::from_millis(500);
 /// Everything is looked at again this often, whatever virtax said or did not say.
 const LOOKS_AT_ALL: Duration = Duration::from_secs(30);
+/// A machine is looked at more closely for as long as a change of it is on trial. What a fix is no good for may take its
+/// time to happen, and by then there may be others to be spared.
+const ON_TRIAL_FOR: Duration = Duration::from_secs(60);
+const LOOKS_AT_THOSE: Duration = Duration::from_secs(2);
+/// How many of them are looked at each time, so that a large fleet is no burden. They take turns.
+const AT_A_TIME: usize = 64;
 /// A cluster that broke off what it was saying is asked again after this long.
 const ASKS_AGAIN: Duration = Duration::from_millis(500);
 const HURT: &str = "a machine was hurt";
@@ -132,6 +138,25 @@ struct Now {
     at_work: JoinSet<Found>,
     /// Machines that are being seen to, and whether something more happened to them since that began.
     busy: BTreeMap<MachineId, bool>,
+    /// Machines that were changed a moment ago, and until when they are on trial.
+    on_trial: VecDeque<(MachineId, Instant)>,
+}
+
+impl Now {
+    fn changed(&mut self, seen: &Seen) {
+        if seen.told && seen.machine.phase == Phase::Running {
+            self.on_trial.retain(|(id, _)| *id != seen.machine.id);
+            self.on_trial.push_back((seen.machine.id.clone(), Instant::now() + ON_TRIAL_FOR));
+        }
+    }
+
+    /// Those of them whose turn it is.
+    fn next_on_trial(&mut self) -> Vec<MachineId> {
+        self.on_trial.retain(|(_, until)| *until > Instant::now());
+        let count = self.on_trial.len().min(AT_A_TIME);
+        self.on_trial.rotate_left(count);
+        self.on_trial.iter().rev().take(count).map(|(id, _)| id.clone()).collect()
+    }
 }
 
 impl Keep {
@@ -147,12 +172,14 @@ impl Keep {
             rolling: JoinSet::new(),
             at_work: JoinSet::new(),
             busy: BTreeMap::new(),
+            on_trial: VecDeque::new(),
         };
         let (says, mut said) = mpsc::channel(256);
         let mut events = self.events().await.context("the cluster does not say what happens in it")?;
-        let (mut directory, mut all) = (interval(LOOKS_AT_THE_DIRECTORY), interval(LOOKS_AT_ALL));
-        directory.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        all.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let [mut directory, mut all, mut on_trial] = [LOOKS_AT_THE_DIRECTORY, LOOKS_AT_ALL, LOOKS_AT_THOSE].map(interval);
+        for each in [&mut directory, &mut all, &mut on_trial] {
+            each.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        }
         loop {
             tokio::select! {
                 event = events.message() => match event {
@@ -163,7 +190,7 @@ impl Keep {
                         now.due = true;
                     }
                 },
-                Some(said) = said.recv() => self.show(&said),
+                Some(said) = said.recv() => self.show(&said, &mut now),
                 Some(found) = now.at_work.join_next() => match found {
                     Ok(found) => self.found(found, &mut now),
                     /* Which machine that was is not known any more, so all of them are free to be seen to. */
@@ -175,13 +202,21 @@ impl Keep {
                 },
                 Some(rolled) = now.rolling.join_next() => {
                     while let Ok(said) = said.try_recv() {
-                        self.show(&said);
+                        self.show(&said, &mut now);
                     }
                     let (halt, rolled) = rolled.unwrap_or_else(|error| (Halt::default(), Err(error.into())));
                     self.rolled(rolled, &halt, &now);
                 }
                 _ = directory.tick() => self.look_at_the_directory(&mut now),
                 _ = all.tick() => now.due = true,
+                _ = on_trial.tick() => {
+                    for id in now.next_on_trial() {
+                        /* What is being seen to is looked at anyway. */
+                        if !now.busy.contains_key(&id) {
+                            self.see(id, &mut now);
+                        }
+                    }
+                }
             }
             if now.due && now.rolling.is_empty() && !now.wanted.is_empty() {
                 now.due = false;
@@ -263,6 +298,7 @@ impl Keep {
             Found::Unknown(_) => {}
             Found::There(seen, halt) => {
                 self.row(seen);
+                now.changed(seen);
                 if seen.untried {
                     now.due = true;
                 }
@@ -296,9 +332,12 @@ impl Keep {
         });
     }
 
-    fn show(&self, said: &Said) {
+    fn show(&self, said: &Said, now: &mut Now) {
         match said {
-            Said::Seen(seen) | Said::Spared(seen) => self.row(seen),
+            Said::Seen(seen) | Said::Spared(seen) => {
+                self.row(seen);
+                now.changed(seen);
+            }
             Said::Rehearsed(rehearsed) => self.board.send_modify(|board| {
                 board.rehearsals.push_front(rehearsed.into());
                 board.rehearsals.truncate(REHEARSALS_SHOWN);
@@ -394,5 +433,30 @@ impl Keep {
             board.trouble = trouble;
             new
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn those_on_trial_take_turns_and_are_let_go() {
+        let id = |number: usize| MachineId::from(format!("mch_{number}"));
+        let mut now = Now {
+            wanted: Wanted::default(),
+            read: None,
+            manner: Manner::only(Go::Look),
+            due: false,
+            rolling: JoinSet::new(),
+            at_work: JoinSet::new(),
+            busy: BTreeMap::new(),
+            on_trial: (0..100).map(|number| (id(number), Instant::now() + ON_TRIAL_FOR)).collect(),
+        };
+        let twice = [now.next_on_trial(), now.next_on_trial()].concat();
+        assert_eq!(twice.len(), 2 * AT_A_TIME);
+        assert_eq!(twice.iter().collect::<BTreeSet<_>>().len(), 100, "each had its turn before any had two");
+        tokio::time::advance(ON_TRIAL_FOR).await;
+        assert!(now.next_on_trial().is_empty() && now.on_trial.is_empty());
     }
 }
