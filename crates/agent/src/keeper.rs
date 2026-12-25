@@ -45,7 +45,7 @@ pub struct Keeper {
     unprobed: bool,
     trouble: String,
     /// The files that came with the order, by the ids of their fixes, until they are on the disk and the order too.
-    unsaved: Option<Vec<(String, Vec<u8>)>>,
+    unsaved: Option<BTreeMap<String, Vec<u8>>>,
     /// Whether the order that lay ready was taken, and is of no use there once it is on the disk.
     laid_ready: bool,
     unkept: String,
@@ -194,10 +194,10 @@ impl Keeper {
         let wanted = self.wanted();
         self.fixes.retain(|id, _| wanted.contains(id));
         let unsaved = self.unsaved.get_or_insert_default();
-        unsaved.retain(|(id, _)| wanted.contains(id));
+        unsaved.retain(|id, _| wanted.contains(id));
         for (file, fix) in files.into_iter().zip(fixes) {
             if fix.manifest.kernel == self.kernel {
-                unsaved.push((fix.manifest.id.clone(), file));
+                unsaved.insert(fix.manifest.id.clone(), file);
                 self.fixes.insert(fix.manifest.id.clone(), fix);
             }
         }
@@ -642,6 +642,19 @@ mod tests {
         let mut again = on(&place, kernel("aa"), String::new());
         again.configure(&config(&key))?;
         assert_eq!((again.order.number, again.lacks()), (5, vec![]));
+        Ok(())
+    }
+
+    #[test]
+    fn an_order_may_be_taken_twice_before_it_is_saved() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let mut keeper = on(&place, kernel("aa"), String::new());
+        keeper.configure(&config(&key))?;
+        for _ in 0..2 {
+            keeper.take(order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        }
+        keeper.save();
+        assert_eq!(keeper.unkept, "");
         Ok(())
     }
 

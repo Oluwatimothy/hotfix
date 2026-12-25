@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use iced_x86::OpKind;
+use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
 use crate::change::{Fate, Replaced, Side, entry_length, is_left_out, throwaway};
 use crate::flow::{Around, leaves};
@@ -159,21 +160,41 @@ fn unnamed(object: &Object) -> Result<Unnamed> {
     Ok(found)
 }
 
-/// Whether two objects are the same in all that goes into the kernel, for those that are not taken apart.
-pub fn is_same(before: &Object, after: &Object) -> bool {
-    let all = |object: &Object| {
-        let sections = object.sections.iter().filter(|section| section.is_kept());
-        let named = |section: &Section| {
-            let relocs = section.relocs.iter().map(|reloc| {
-                let symbol = &object.symbols[reloc.symbol];
-                let place = symbol.section.map(|at| object.sections[at].name.clone());
-                (reloc.at, reloc.kind, symbol.name.clone(), place, symbol.offset, reloc.addend)
-            });
-            (section.name.clone(), section.data.clone(), section.size, relocs.collect::<Vec<_>>())
-        };
-        sections.map(named).collect::<Vec<_>>()
-    };
-    all(before) == all(after)
+/// A section of an object of any kind, as it goes into the kernel: its name, what it holds, how long it is, and what the
+/// linker writes where.
+type Raw = (String, Vec<u8>, u64, Vec<(u64, String, String)>);
+
+/// Whether two objects are the same in all that goes into the kernel. It is for those that are not taken apart, some of
+/// which are made for another mode of the processor.
+pub fn is_same(before: &[u8], after: &[u8]) -> Result<bool> {
+    Ok(before == after || raw(before)? == raw(after)?)
+}
+
+fn raw(bytes: &[u8]) -> Result<Vec<Raw>> {
+    let file = object::File::parse(bytes).context("the compiler made no object")?;
+    let is_kept = |section: &object::Section<'_, '_>| matches!(section.flags(), object::SectionFlags::Elf { sh_flags, .. } if sh_flags.intersects(object::elf::SHF_ALLOC));
+    let mut sections = Vec::new();
+    for section in file.sections().filter(is_kept) {
+        let mut holes = Vec::new();
+        for (at, reloc) in section.relocations() {
+            let to = match reloc.target() {
+                object::RelocationTarget::Symbol(symbol) => {
+                    let symbol = file.symbol_by_index(symbol)?;
+                    let place = symbol.section_index().map(|at| file.section_by_index(at)).transpose()?;
+                    format!(
+                        "{} {:?} {}",
+                        symbol.name()?,
+                        place.map(|place| place.name().map(str::to_owned)).transpose()?,
+                        symbol.address()
+                    )
+                }
+                other => format!("{other:?}"),
+            };
+            holes.push((at, to, format!("{:?} {}", reloc.flags(), reloc.addend())));
+        }
+        sections.push((section.name()?.to_owned(), section.data()?.to_vec(), section.size(), holes));
+    }
+    Ok(sections)
 }
 
 /// Goes through all that the two sides do not have in common.
@@ -542,6 +563,26 @@ mod tests {
         ];
         for body in out {
             assert!(matches!(refused(&with("two", body), &with("2", body)), Refusal::Data(_)), "{body}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_taken_apart_is_the_same_only_to_the_last_byte() {
+        let made = |mode: &str, source: &str| {
+            let place = tempfile::tempdir().unwrap();
+            let (from, to) = (place.path().join("a.c"), place.path().join("a.o"));
+            fs::write(&from, source).unwrap();
+            let how = [mode, "-O2", "-g", "-ffreestanding", "-fno-pic", "-c", "-o"];
+            let done = Command::new("cc").args(how).args([&to, &from]).status().unwrap();
+            assert!(done.success());
+            fs::read(to).unwrap()
+        };
+        for mode in ["-m16", "-m32", "-m64"] {
+            let source = "extern int more(int); int f(int x) { return more(x) + 1; }";
+            let one = made(mode, source);
+            assert!(is_same(&one, &made(mode, &format!("\n\n{source}"))).unwrap(), "only the lines are others");
+            assert!(!is_same(&one, &made(mode, &source.replace("+ 1", "+ 2"))).unwrap());
+            assert!(!is_same(&one, &made(mode, &source.replace("more", "less"))).unwrap());
         }
     }
 

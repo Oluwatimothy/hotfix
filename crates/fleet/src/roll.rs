@@ -26,6 +26,8 @@ const AT_ONCE: usize = 64;
 /// processors of one worker. So the machines of a worker are changed in turn. Few take longer than this, and one that
 /// does, because a task of it is where the change goes, does not keep the others waiting.
 const TURN: Duration = Duration::from_secs(1);
+/// And this much longer for each fix, which has to be read, checked and loaded first. That keeps a processor busy.
+const TURN_FOR_EACH: Duration = Duration::from_millis(10);
 /// What a worker still does about a copy once that is gone keeps its processors busy. The first machines to be changed
 /// would stand still for longer because of it.
 const CLEARED_WITHIN: Duration = Duration::from_millis(500);
@@ -171,6 +173,7 @@ impl Fleet {
     ) -> Vec<Seen> {
         let (slots, mut turns) = (Arc::new(Semaphore::new(AT_ONCE)), BTreeMap::<_, Arc<Semaphore>>::new());
         let (mut at_work, mut whose) = (JoinSet::new(), BTreeMap::new());
+        let long = TURN + TURN_FOR_EACH * u32::try_from(wanted.manifests().count()).unwrap_or(u32::MAX);
         for machine in machines {
             let changes = how.go >= Go::Tell && machine.phase == Phase::Running;
             let turn = changes.then(|| turns.entry(machine.on.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone());
@@ -182,7 +185,7 @@ impl Fleet {
                 };
                 let _slot = slots.acquire().await;
                 let mut seen = pin!(fleet.see(machine, &wanted, &how));
-                if let Ok(seen) = timeout(TURN, &mut seen).await {
+                if let Ok(seen) = timeout(long, &mut seen).await {
                     return seen;
                 }
                 drop(turn);

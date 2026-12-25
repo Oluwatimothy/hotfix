@@ -283,7 +283,7 @@ impl Forge {
         self.keep(&closed)?;
         for (unit, object) in &self.tree.compile(&changed.path(), &out, &closed)? {
             let (before, after) = (fs::read(self.kept(unit))?, fs::read(object)?);
-            if !account::is_same(&objects::Object::parse(&before)?, &objects::Object::parse(&after)?) {
+            if !account::is_same(&before, &after)? {
                 refuse!(NotOnlyC, "what {} becomes, which is no C of the kernel's own", unit.source);
             }
         }

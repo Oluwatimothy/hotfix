@@ -109,7 +109,7 @@ struct move {
 
 	atomic_t arrived, forgot;
 	int step, result;
-	bool done;
+	bool done, touched;
 
 	struct in_the_way named[NAMED_MOST];
 	unsigned int nr_in_the_way;
@@ -454,6 +454,32 @@ static int stopped(void *data)
 	return 0;
 }
 
+/*
+ * Once a machine has been captured, or has come out of its sleep, the first
+ * write to a page waits for the host, some 70 us each time. So each page that
+ * is about to be written to gets one of its own bytes written over itself while
+ * the machine still runs on: whoever runs that code sees no difference.
+ */
+static void touch(struct move *move)
+{
+	unsigned long page = 0;
+	unsigned int i, end;
+	u8 *at, byte;
+
+	for (i = 0; i < move->nr_pokes; i++)
+		for (end = 0; end < HOTFIX_JUMP; end += HOTFIX_JUMP - 1) {
+			at = move->pokes[i].at + end;
+			if (PFN_DOWN((unsigned long)at) == page)
+				continue;
+			page = PFN_DOWN((unsigned long)at);
+			byte = READ_ONCE(*at);
+			text_poke(at, &byte, 1);
+			cond_resched();
+		}
+	WRITE_ONCE(writing, NULL);
+	move->touched = true;
+}
+
 static int stop_and_write(struct move *move)
 {
 	ktime_t began;
@@ -463,6 +489,8 @@ static int stop_and_write(struct move *move)
 	move->done = false;
 	cpus_read_lock();
 	mutex_lock(&text_mutex);
+	if (!move->touched)
+		touch(move);
 	/* A processor stands still from when it is told to until the last of them
 	 * is through. From here to there is a little longer than any of them did. */
 	began = ktime_get();
