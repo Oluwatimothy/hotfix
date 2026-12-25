@@ -4,20 +4,29 @@ mod agent;
 mod copy;
 pub mod keep;
 pub mod machine;
+mod orders;
 mod rehearse;
 mod roll;
 mod wanted;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
-use virtax::Client;
+use anyhow::{Context, Result, bail};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use virtax::{Arrival, Arriving, Client, Machine};
 
 pub use machine::{Go, Seen, Standing};
 pub use rehearse::Rehearsed;
 pub use roll::{Halt, Manner, Rolled, Said, Tried};
-pub use virtax::Phase;
+pub use virtax::{Phase, Point};
 pub use wanted::Wanted;
+
+use orders::Orders;
+
+/// The longest that a machine is waited for on its way from one phase to another.
+const ARRIVES_WITHIN: Duration = Duration::from_secs(60);
 
 /// The machines of a cluster, and how to reach the agent in each.
 #[derive(Clone, Debug)]
@@ -29,6 +38,7 @@ pub struct Fleet {
     pub trust: Vec<String>,
     /// What tells the copies of this run from those of another.
     run: String,
+    orders: Arc<Mutex<Orders>>,
 }
 
 impl Fleet {
@@ -45,6 +55,29 @@ impl Fleet {
             .await
             .with_context(|| format!("the cluster's configuration has no guest service {service:?}: see the README"))?;
         let begun = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-        Ok(Self { client, service: service.to_owned(), trust, run: format!("{begun:x}-{}", std::process::id()) })
+        let run = format!("{begun:x}-{}", std::process::id());
+        Ok(Self { client, service: service.to_owned(), trust, run, orders: Arc::default() })
+    }
+}
+
+/// What `work` comes to, unless it takes longer than `most`: a cluster that lost a worker may leave a call without an
+/// answer for ever.
+async fn within<Done, Error: Into<anyhow::Error>>(
+    most: Duration,
+    what: &str,
+    work: impl Future<Output = Result<Done, Error>>,
+) -> Result<Done> {
+    match timeout(most, work).await {
+        Ok(done) => done.map_err(Into::into).with_context(|| what.to_owned()),
+        Err(_) => bail!("{what}: not within {most:?}"),
+    }
+}
+
+/// The machine once it is where it was asked to be.
+async fn arrived(what: &str, arriving: Arriving) -> Result<Machine> {
+    match within(ARRIVES_WITHIN, what, arriving).await? {
+        Arrival::Arrived(machine) => Ok(machine),
+        Arrival::CalledOff { why, .. } => bail!("{what}: {why}"),
+        _ => bail!("{what}: somebody asked something else of it"),
     }
 }

@@ -64,14 +64,16 @@ const short = id => id.slice(0, 12);
 
 function says(board, machines) {
   const of = standing => machines.filter(machine => machine.standing === standing).length;
-  const [right, ready, not, hurt] = ["right", "ready", "not", "hurt"].map(of), open = of("open");
+  const [right, ready, not, hurt, open, beyond] = ["right", "ready", "not", "hurt", "open", "beyond"].map(of);
   if (!board.fixes.length) return "No fix is wanted.";
   if (board.halted) return `Stopped: ${board.halted}.`;
   if (hurt) return `${count(hurt, "machine is", "machines are")} hurt.`;
   if (not) return board.rolling ? `${right + ready} of ${count(machines.length, "machine")} done.` : `${count(not, "machine is", "machines are")} not as wanted.`;
   if (open) return `${count(open, "machine is", "machines are")} still open.`;
   if (ready) return `${count(right, "machine is", "machines are")} fixed, and ${ready} will be on waking.`;
-  return machines.length === 1 ? "The one machine is fixed." : `All ${machines.length} machines are fixed.`;
+  if (!right) return beyond ? "No machine here has a kernel of virtax's." : "There is no machine.";
+  if (beyond) return `${count(right, "machine is", "machines are")} fixed, and ${beyond} left alone.`;
+  return right === 1 ? "The one machine is fixed." : `All ${right} machines are fixed.`;
 }
 
 function halted(board) {

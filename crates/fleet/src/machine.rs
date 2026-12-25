@@ -5,25 +5,28 @@ use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+use hotfix_agent::proto::{Order, Ordered, Probe, Report};
 use hotfix_agent::{Config, SPEAKS};
-use hotfix_agent::proto::{Order, Probe, Report};
-use virtax::{Kind, Machine, Phase, UsesService};
+use virtax::{Error, Kind, Machine, MachineId, Missing, Phase, UsesService};
 
-use crate::{Fleet, Wanted, agent};
+use crate::orders::ready_for;
+use crate::{Fleet, Manner, Wanted, agent, arrived, within};
 
-/// On a machine: the kernel it was seen with, and the mark of the fixes that were in force when it was. A machine that
-/// is asleep cannot be asked, and has in its memory what it had then.
+/// On a machine: the kernel it was seen with last.
 pub const KERNEL: &str = "hotfix.kernel";
+/// On a machine: the mark of the fixes that its kernel was seen to run, all well. It is taken off before the machine is
+/// told anything else, so one that is asleep and has it has just these in its memory.
 pub const FIXES: &str = "hotfix.fixes";
+/// On a machine: the number of the last order that it may have got.
+const ORDER: &str = "hotfix.order";
+/// On a machine: the mark of fixes that were no good for it, and why.
+const HURT: &str = "hotfix.hurt";
+pub(crate) const LABELS: [&str; 4] = [KERNEL, FIXES, ORDER, HURT];
 
-/// The kernel's flags for what should never be: a page that is not as it was left, a fault survived, a warning, and a
-/// processor that did not get away.
-const HURT: [(u32, &str); 4] = [
-    (5, "its kernel found a bad page"),
-    (7, "its kernel survived a fault"),
-    (9, "its kernel warned of something"),
-    (14, "a processor of its kernel hung"),
-];
+/// The longest that one machine is seen to for. Each step has a limit of its own, and few come near it.
+const SEEN_WITHIN: Duration = Duration::from_secs(180);
+/// A machine that is woken to be changed goes back to sleep. It runs on for this long first, to show that it is well.
+const WOKEN_FOR: Duration = Duration::from_secs(1);
 
 /// How far to go with a machine that is not as it is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,7 +52,7 @@ pub enum Standing {
     Open(String),
     /// It is not as it is wanted, and will be tried again: why.
     Not(String),
-    /// Its kernel reported a fault since the change.
+    /// What is wanted was no good for it. Nothing of that kind goes to any machine until something else is wanted.
     Hurt(String),
     /// Nothing can be done for it: why.
     Beyond(String),
@@ -86,13 +89,40 @@ pub struct Seen {
     pub not_made: BTreeSet<String>,
     /// Whether it was told anything.
     pub told: bool,
+    /// Whether it was told nothing because its kernel has not been through a rehearsal.
+    pub untried: bool,
     pub took: Duration,
 }
 
+impl Seen {
+    pub(crate) fn new(machine: Machine, standing: Standing) -> Self {
+        let not_made = BTreeSet::new();
+        Self { machine, standing, report: None, not_made, told: false, untried: false, took: Duration::ZERO }
+    }
+
+    /// The kernel it was found to have, or said to have before it slept.
+    #[must_use]
+    pub fn kernel(&self) -> Option<&str> {
+        let asked = self.report.as_ref().map(|report| &report.build_id);
+        asked.or_else(|| self.machine.labels.get(KERNEL)).map(String::as_str)
+    }
+
+    /// The number of the last order that it may have got.
+    fn last_order(&self) -> u64 {
+        let label = self.machine.labels.get(ORDER).and_then(|number| number.parse().ok()).unwrap_or(0);
+        self.report.as_ref().map_or(0, |report| report.order).max(label)
+    }
+
+    /// Why what is wanted is no good for it, if that was found.
+    fn hurt_by(&self, mark: &str) -> Option<&str> {
+        self.machine.labels.get(HURT)?.strip_prefix(mark)?.strip_prefix(": ")
+    }
+}
+
 /// The number of an order given now, higher than that of any one before.
-pub fn number(after: u64) -> u64 {
+pub(crate) fn number(after: u64) -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    u64::try_from(now.as_millis()).unwrap_or(u64::MAX).max(after + 1)
+    u64::try_from(now.as_millis()).unwrap_or(u64::MAX).max(after.saturating_add(1))
 }
 
 /// A fix that is in force, and whose own test says that the fault is there all the same.
@@ -100,221 +130,407 @@ fn unfixed(report: &Report) -> Option<&str> {
     report.fixes.iter().find(|fix| fix.in_force && fix.probe() == Probe::Vulnerable).map(|fix| fix.id.as_str())
 }
 
-/// Whether the machine has what is wanted of its kernel in force, and no more of ours.
-fn is_right(report: &Report, wanted: &Wanted) -> bool {
-    let ids = wanted.for_kernel(Some(&report.build_id)).map(|one| one.manifest.id.as_str()).collect::<BTreeSet<_>>();
-    let there = report.fixes.iter().filter(|fix| fix.in_force).map(|fix| fix.id.as_str()).collect::<BTreeSet<_>>();
-    let told = report.fixes.iter().filter(|fix| fix.wanted).map(|fix| fix.id.as_str()).collect::<BTreeSet<_>>();
-    report.trouble.is_empty() && there == ids && told == ids
+fn ids(report: &Report, which: impl Fn(&hotfix_agent::proto::Fix) -> bool) -> BTreeSet<&str> {
+    report.fixes.iter().filter(|fix| which(fix)).map(|fix| fix.id.as_str()).collect()
 }
 
-/// What the kernel has reported since `before` that should never be.
-#[must_use]
-pub fn hurt(before: u64, after: u64) -> Option<&'static str> {
-    let new = after & !before;
-    HURT.iter().find(|(bit, _)| new >> bit & 1 == 1).map(|(_, what)| *what)
+fn wanted_ids<'wanted>(wanted: &'wanted Wanted, build_id: &str) -> BTreeSet<&'wanted str> {
+    wanted.for_kernel(build_id).map(|one| one.manifest.id.as_str()).collect()
+}
+
+/// Whether the machine has what is wanted of its kernel in force, and no more of ours.
+fn is_right(report: &Report, wanted: &Wanted) -> bool {
+    let wanted = wanted_ids(wanted, &report.build_id);
+    report.trouble.is_empty() && ids(report, |fix| fix.in_force) == wanted && ids(report, |fix| fix.wanted) == wanted
+}
+
+/// Whether something that the machine was ordered to have is no longer wanted. Of one that was hurt, any of it may have
+/// been what did that.
+fn takes_away(report: &Report, wanted: &Wanted) -> bool {
+    !ids(report, |fix| fix.wanted).is_subset(&wanted_ids(wanted, &report.build_id))
+}
+
+/// How a machine whose agent has answered stands.
+fn judge(report: &Report, wanted: &Wanted) -> Standing {
+    if !report.harm.is_empty() && !takes_away(report, wanted) {
+        Standing::Hurt(report.harm.clone())
+    } else if is_right(report, wanted) {
+        /* Only of what is wanted: one that does not do what it should can still be taken away. */
+        unfixed(report).map_or(Standing::Right, |id| {
+            Standing::Hurt(format!("{id} is in force, but its own test finds the fault still there"))
+        })
+    } else if report.trouble.is_empty() {
+        Standing::Not("it has not been told of this".into())
+    } else {
+        Standing::Not(report.trouble.clone())
+    }
+}
+
+/// The names if they are few, and else the first of them and how many more there are.
+fn some_of(names: &BTreeSet<String>) -> String {
+    let first = names.iter().take(3).map(String::as_str).collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(3) {
+        0 => first,
+        more => format!("{first} and {more} more"),
+    }
 }
 
 impl Fleet {
-    fn uses<'machine>(&self, machine: &'machine Machine) -> Option<&'machine UsesService> {
-        machine.inside.as_ref()?.services.iter().find(|uses| uses.service == self.service)
-    }
-
     fn config(&self, machine: &Machine) -> Option<Config> {
-        self.uses(machine).map(|uses| uses.config.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default())
+        let ours = machine.inside.as_ref()?.services.iter().find(|uses| uses.service == self.service)?;
+        Some(ours.config.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default())
     }
 
-    /// The services of the machine that are not ours.
-    fn others(&self, machine: &Machine) -> impl Iterator<Item = UsesService> + use<'_> {
-        let services = machine.inside.iter().flat_map(|inside| inside.services.clone()).collect::<Vec<_>>();
-        services.into_iter().filter(|uses| uses.service != self.service)
+    /// Whether the machine has the agent, and that heeds who we do.
+    fn has_agent(&self, machine: &Machine) -> bool {
+        self.config(machine).is_some_and(|config| config.trust == self.trust)
     }
 
-    /// Gives the machine the agent with `config`, beside the services it has.
-    async fn give(&self, machine: &Machine, config: &Config) -> Result<Machine> {
-        let ours = UsesService::new(&self.service).config(serde_json::to_string(config)?);
-        Ok(self.client.machine(&machine.id).set_services(self.others(machine).chain([ours])).await?)
+    /// Gives the machine the agent, or takes it off, beside the other services that it has by now.
+    async fn give(&self, machine: &MachineId, agent: bool) -> Result<Machine> {
+        let handle = self.client.machine(machine);
+        let now = handle.get().await?;
+        let services = now.inside.map(|inside| inside.services).unwrap_or_default();
+        let others = services.into_iter().filter(|uses| uses.service != self.service);
+        let config = serde_json::to_string(&Config { trust: self.trust.clone() })?;
+        let ours = agent.then(|| UsesService::new(&self.service).config(config));
+        Ok(handle.set_services(others.chain(ours)).await?)
     }
 
-    /// Looks at a machine, and goes as far as `go` to have it as it is wanted if it is not so already.
-    pub async fn see(&self, machine: Machine, wanted: &Wanted, go: Go) -> Seen {
-        let begun = Instant::now();
-        let mut seen = Seen {
-            standing: Standing::Right,
-            report: None,
-            not_made: BTreeSet::new(),
-            told: false,
-            took: Duration::ZERO,
-            machine,
+    /// Writes our labels on the machine, or takes them off, beside the others that it has by now.
+    async fn label(&self, seen: &mut Seen, ours: &[(&str, Option<String>)]) -> Result<()> {
+        let is_so = |labels: &std::collections::BTreeMap<String, String>| {
+            ours.iter().all(|(key, value)| labels.get(*key) == value.as_ref())
         };
+        if is_so(&seen.machine.labels) {
+            return Ok(());
+        }
+        let handle = self.client.machine(&seen.machine.id);
+        let mut labels = handle.get().await?.labels;
+        for (key, value) in ours {
+            match value {
+                Some(value) => labels.insert((*key).to_owned(), value.clone()),
+                None => labels.remove(*key),
+            };
+        }
+        seen.machine = handle.update().labels(labels).await?;
+        Ok(())
+    }
+
+    /// Looks at a machine, and goes as far as `how` says to have it as it is wanted if it is not so already.
+    pub async fn see(&self, machine: Machine, wanted: &Wanted, how: &Manner) -> Seen {
+        let begun = Instant::now();
+        let mut seen = Seen::new(machine, Standing::Right);
         seen.standing = if seen.machine.shape.kind != Kind::Oci {
             Standing::Beyond("it brings a kernel of its own".into())
         } else {
-            let done = match seen.machine.phase {
-                /* What is set on a machine as it comes out of a point or out of its sleep may never reach it. */
-                phase if phase != seen.machine.wanted => {
-                    Ok(Standing::Not(format!("it is to be {} in a moment", seen.machine.wanted)))
+            let done = within(SEEN_WITHIN, "it cannot be seen to", async {
+                match seen.machine.phase {
+                    /* What is set on a machine as it comes out of a point or out of its sleep may never reach it. */
+                    phase if phase != seen.machine.wanted => {
+                        Ok::<_, anyhow::Error>(Standing::Not(format!("it is to be {} in a moment", seen.machine.wanted)))
+                    }
+                    Phase::Running => self.running(&mut seen, wanted, how).await,
+                    Phase::Hibernated if how.go == Go::Wake => self.woken(&mut seen, wanted, how).await,
+                    _ => self.asleep(&mut seen, wanted, how).await,
                 }
-                Phase::Running => self.running(&mut seen, wanted, go).await,
-                Phase::Hibernated if go == Go::Wake => self.woken(&mut seen, wanted).await,
-                _ => self.asleep(&mut seen, wanted, go).await,
-            };
-            done.unwrap_or_else(|error| Standing::Not(format!("{error:#}")))
+            });
+            done.await.unwrap_or_else(|error| Standing::Not(format!("{error:#}")))
         };
+        /* One that cannot be asked now may have said so before. */
+        if let Standing::Not(_) = seen.standing
+            && seen.report.is_none()
+            && let Some(kernel) = seen.kernel()
+            && let Some(why) = seen.hurt_by(&wanted.mark(kernel))
+        {
+            seen.standing = Standing::Hurt(why.to_owned());
+        }
         if matches!(seen.standing, Standing::Right | Standing::Ready) && !seen.not_made.is_empty() {
-            let names = seen.not_made.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
-            seen.standing = Standing::Open(format!("nobody forged {names} for its kernel"));
+            seen.standing = Standing::Open(format!("nobody forged {} for its kernel", some_of(&seen.not_made)));
         }
         seen.took = begun.elapsed();
         seen
     }
 
-    async fn running(&self, seen: &mut Seen, wanted: &Wanted, go: Go) -> Result<Standing> {
-        let tell = go >= Go::Tell;
+    async fn running(&self, seen: &mut Seen, wanted: &Wanted, how: &Manner) -> Result<Standing> {
+        let known = seen.machine.labels.contains_key(KERNEL);
         let config = self.config(&seen.machine);
-        if config.is_none() && wanted.is_empty() {
+        if config.is_none() && !known && wanted.is_empty() {
             return Ok(Standing::Right);
         }
-        let plain = Config { trust: self.trust.clone(), order: None };
-        let had_it = config.is_some() && seen.machine.labels.contains_key(KERNEL);
-        if config.as_ref().is_none_or(|config| config.trust != self.trust) {
-            if go < Go::Meet {
-                return Ok(Standing::Not("it does not have the agent".into()));
+        let given = !self.has_agent(&seen.machine);
+        if given {
+            if how.go < Go::Meet {
+                let taken_off = config.is_none() && known;
+                let why = if taken_off { "its agent was taken off it, whatever it had" } else { "it does not have the agent" };
+                return Ok(Standing::Not(why.into()));
             }
-            seen.machine = self.give(&seen.machine, &plain).await?;
-            seen.told = true;
+            seen.machine = self.give(&seen.machine.id, true).await?;
         }
         let handle = self.client.machine(&seen.machine.id);
-        let mut report = if seen.told {
-            agent::look(&handle, &self.service, agent::STARTS_WITHIN).await?
-        } else {
-            match agent::look(&handle, &self.service, agent::STILL_THERE_WITHIN).await {
-                /* Somebody set the agent on it before it ran, and so it never got it: see `asleep`. virtax forgets
-                 * what it takes for given only as a machine without the service wakes. */
-                Err(_) if !had_it && go < Go::Wake => {
-                    return Ok(Standing::Not(
-                        "the agent was set on it before it ran, and virtax does not bring it there: --wake mends that".into(),
-                    ));
-                }
-                Err(_) if !had_it => {
-                    handle.set_services(self.others(&seen.machine)).await?;
-                    handle.hibernate().wait().await.context("it does not go to sleep")?;
-                    handle.wake().wait().await.context("it does not wake")?;
-                    seen.machine = self.give(&seen.machine, &plain).await?;
-                    seen.told = true;
-                    agent::look(&handle, &self.service, agent::STARTS_WITHIN).await?
-                }
-                report => report?,
+        let patience = if given { agent::STARTS_WITHIN } else { agent::STILL_THERE_WITHIN };
+        let mut report = match agent::look(&handle, &self.service, patience).await {
+            /* Somebody set the agent on it before it ran, and so it never got it: see `asleep`. virtax forgets
+             * what it takes for given only as a machine without the service wakes. */
+            Err(_) if !given && !known && how.go < Go::Wake => {
+                return Ok(Standing::Not(
+                    "the agent was set on it before it ran, and virtax does not bring it there: --wake mends that".into(),
+                ));
             }
+            Err(_) if !given && !known => {
+                self.give(&seen.machine.id, false).await?;
+                arrived("it does not go to sleep", handle.hibernate().wait()).await?;
+                arrived("it does not wake", handle.wake().wait()).await?;
+                seen.machine = self.give(&seen.machine.id, true).await?;
+                agent::look(&handle, &self.service, agent::STARTS_WITHIN).await?
+            }
+            report => report?,
         };
         if report.speaks != SPEAKS {
-            return Ok(Standing::Not("its agent is of another version, and is replaced only when the machine starts anew".into()));
-        }
-        let before = report.tainted;
-        if !is_right(&report, wanted) && tell {
-            let has = |id: &str| report.fixes.iter().any(|fix| fix.id == id && !fix.name.is_empty());
-            let order = wanted.order(number(report.order), Some(&report.build_id), has);
-            report = agent::settle(&handle, &self.service, &order).await?;
-            seen.told = true;
+            return Ok(Standing::Not(
+                "its agent is of another version, and is replaced only when the machine starts anew".into(),
+            ));
         }
         seen.not_made = wanted.not_made_for(&report.build_id);
-        let standing = if let Some(why) = hurt(before, report.tainted) {
-            Standing::Hurt(format!("{why} since the change"))
-        } else if is_right(&report, wanted) {
-            /* Only of what is wanted: one that does not do what it should can still be taken away. */
-            unfixed(&report).map_or(Standing::Right, |id| {
-                Standing::Hurt(format!("{id} is in force, but its own test finds the fault still there"))
-            })
-        } else if report.trouble.is_empty() {
-            Standing::Not("it has not been told of this".into())
-        } else {
-            Standing::Not(report.trouble.clone())
-        };
-        if standing == Standing::Right && go >= Go::Meet {
-            self.note(seen, &report, wanted).await?;
-            /* The order that it was given in its sleep has done its work. */
-            if self.config(&seen.machine).is_some_and(|config| config.order.is_some()) {
-                seen.machine = self.give(&seen.machine, &plain).await?;
+        let mut standing = judge(&report, wanted);
+        if let Standing::Not(why) = &mut standing
+            && !is_right(&report, wanted)
+            && how.may_tell()
+        {
+            if how.lacks_rehearsal(&report.build_id, wanted) {
+                seen.untried = true;
+                *why = "its kernel has not been through a rehearsal of this".into();
+            } else {
+                seen.report = Some(report.clone());
+                match self.tell(seen, &report, wanted).await? {
+                    Ok(after) => {
+                        standing = judge(&after, wanted);
+                        report = after;
+                    }
+                    Err(why) => standing = Standing::Hurt(why),
+                }
             }
+        }
+        if how.go >= Go::Meet {
+            self.note(seen, &report, wanted, &standing).await?;
         }
         seen.report = Some(report);
         Ok(standing)
     }
 
-    /// Writes on the machine what it has, for when it is asleep.
-    async fn note(&self, seen: &mut Seen, report: &Report, wanted: &Wanted) -> Result<()> {
-        let mark = wanted.mark(&report.build_id);
-        let labels = &seen.machine.labels;
-        if labels.get(KERNEL) != Some(&report.build_id) || labels.get(FIXES) != Some(&mark) {
-            let mut update = self.client.machine(&seen.machine.id).update();
-            for (key, value) in labels.iter().filter(|(key, _)| *key != KERNEL && *key != FIXES) {
-                update = update.label(key, value);
+    /// Has a machine that runs carry out what is wanted: how it is then, or how that hurt it.
+    async fn tell(&self, seen: &mut Seen, before: &Report, wanted: &Wanted) -> Result<Result<Report, String>> {
+        let number = number(seen.last_order());
+        /* From here on nobody can know what it has until it says so. */
+        self.label(seen, &[(FIXES, None), (HURT, None), (ORDER, Some(number.to_string()))]).await?;
+        let has = |id: &str| before.fixes.iter().any(|fix| fix.id == id && !fix.name.is_empty());
+        let order = wanted.order(number, |kernel| kernel == before.build_id, has);
+        let handle = self.client.machine(&seen.machine.id);
+        seen.told = true;
+        let why = match agent::settle(&handle, &self.service, &order).await {
+            Ok(report) if report.boot == before.boot => return Ok(Ok(report)),
+            Ok(_) => None,
+            Err(error) => Some(error),
+        };
+        /* It may have gone to sleep or away, the connection may have broken, or this was the last it did. */
+        let now = handle.get().await?;
+        if now.phase != Phase::Running && now.phase != Phase::Stopped {
+            return Err(why.context("no answer").unwrap_or_else(|error| error));
+        }
+        Ok(match self.has_come_through(&now, before).await {
+            Ok(report) => Ok(report),
+            Err(why) => Err(why),
+        })
+    }
+
+    /// Whether a machine that was changed is there still, and all well. If it is not, what became of it.
+    async fn has_come_through(&self, now: &Machine, before: &Report) -> Result<Report, String> {
+        if now.phase == Phase::Stopped {
+            return Err("it stopped as it was changed, or right after".into());
+        }
+        match agent::look(&self.client.machine(&now.id), &self.service, agent::COMES_BACK_WITHIN).await {
+            Ok(report) if !report.harm.is_empty() => Err(report.harm),
+            Ok(report) if report.boot != before.boot => Err("it started anew as it was changed, or right after".into()),
+            Ok(report) => Ok(report),
+            Err(error) => Err(format!("it no longer answers since it was changed: {error:#}")),
+        }
+    }
+
+    /// Looks again at a machine that was changed a moment ago.
+    pub(crate) async fn look_again(&self, mut seen: Seen, wanted: &Wanted) -> Seen {
+        let Some(before) = seen.report.clone().filter(|_| seen.told && seen.standing.is_well()) else { return seen };
+        /* It may have been put to sleep since, or be gone, and either is no harm. */
+        let Ok(now) = self.client.machine(&seen.machine.id).get().await else { return seen };
+        if now.phase != Phase::Running && now.phase != Phase::Stopped {
+            return seen;
+        }
+        if let Err(why) = self.has_come_through(&now, &before).await {
+            let labels = [(FIXES, None), (HURT, Some(format!("{}: {why}", wanted.mark(&before.build_id))))];
+            if let Err(error) = self.label(&mut seen, &labels).await {
+                eprintln!("{} was hurt, and that cannot be written on it: {error:#}", now.id);
             }
-            seen.machine = update.label(KERNEL, &report.build_id).label(FIXES, mark).await?;
+            seen.standing = Standing::Hurt(why);
+        }
+        seen
+    }
+
+    /// Writes on the machine what it is found to have, for when it cannot be asked.
+    async fn note(&self, seen: &mut Seen, report: &Report, wanted: &Wanted, standing: &Standing) -> Result<()> {
+        let mark = wanted.mark(&report.build_id);
+        let kernel = (KERNEL, Some(report.build_id.clone()));
+        match standing {
+            Standing::Right => {
+                let order = (ORDER, Some(seen.last_order().max(report.order).to_string()));
+                self.label(seen, &[kernel, order, (FIXES, Some(mark)), (HURT, None)]).await?;
+                /* The order that it was given in its sleep has done its work. */
+                if ready_for(&seen.machine).is_some() {
+                    seen.machine = self.lay(&seen.machine.id, None).await?;
+                }
+            }
+            Standing::Hurt(why) => self.label(seen, &[kernel, (FIXES, None), (HURT, Some(format!("{mark}: {why}")))]).await?,
+            _ => self.label(seen, &[kernel]).await?,
         }
         Ok(())
     }
 
-    /// A machine that does not run cannot be asked anything, and nothing reaches it as it wakes before virtax shows it
-    /// as running. But the configuration of its agent does, so the order and the fixes go in there.
+    /// A machine that does not run finds its order as it wakes or starts.
     ///
-    /// Only an agent that is in its memory already can heed them. virtax 0.1.21 does not put the files of a service into
-    /// a machine that got the service in its sleep, not as it wakes and not after: it takes them for given. So the agent
-    /// is never set on such a machine, and taken off one that has it so, for only then can it get it once it runs.
-    async fn asleep(&self, seen: &mut Seen, wanted: &Wanted, go: Go) -> Result<Standing> {
-        let kernel = seen.machine.labels.get(KERNEL).cloned();
-        if let Some(kernel) = &kernel {
-            seen.not_made = wanted.not_made_for(kernel);
+    /// Only an agent that is in its memory or on its disk already can heed one. virtax 0.1.21 does not put the files of a
+    /// service into a machine that got the service in its sleep, not as it wakes and not after: it takes them for given.
+    /// So the agent is never set on such a machine, and taken off one that has it so, for only then can it get it once it
+    /// runs.
+    async fn asleep(&self, seen: &mut Seen, wanted: &Wanted, how: &Manner) -> Result<Standing> {
+        let phase = seen.machine.phase;
+        let has_service = self.config(&seen.machine).is_some();
+        let Some(kernel) = seen.machine.labels.get(KERNEL).cloned() else {
+            if !has_service && wanted.is_empty() {
+                return Ok(Standing::Right);
+            }
+            if has_service && phase == Phase::Hibernated && how.may_tell() {
+                seen.machine = self.give(&seen.machine.id, false).await?;
+            }
+            return Ok(Standing::Not(format!("it is {phase}, and can be given the agent only once it runs")));
+        };
+        if !has_service {
+            return Ok(Standing::Not(format!(
+                "its agent was taken off it. It is {phase}, and can be given it only once it runs"
+            )));
         }
-        let marked = kernel.as_ref().is_some_and(|kernel| seen.machine.labels.get(FIXES) == Some(&wanted.mark(kernel)));
-        let config = self.config(&seen.machine);
-        let given = config.as_ref().and_then(|config| config.order().ok().flatten());
-        let stopped = seen.machine.phase == Phase::Stopped;
-        if config.is_none() && wanted.is_empty() {
-            return Ok(Standing::Right);
+        seen.not_made = wanted.not_made_for(&kernel);
+        let mark = wanted.mark(&kernel);
+        if let Some(why) = seen.hurt_by(&mark) {
+            return Ok(Standing::Hurt(why.to_owned()));
         }
-        if marked && given.is_none() {
-            /* One that is stopped has nothing in its memory. But its agent has its last order on its disk. */
+        let has_agent = self.has_agent(&seen.machine);
+        let stopped = phase == Phase::Stopped;
+        let laid = ready_for(&seen.machine).map(|(mark, _)| mark.to_owned());
+        let had_it = laid.is_none() && seen.machine.labels.get(FIXES) == Some(&mark);
+        /* One that is stopped starts with whatever kernel virtax has by then, and has its last order on its disk. */
+        if has_agent && had_it && (!stopped || wanted.is_empty()) {
             return Ok(if stopped { Standing::Ready } else { Standing::Right });
         }
-        if seen.machine.phase == Phase::Paused {
-            return Ok(Standing::Not("it is paused, and nothing reaches it until it goes on".into()));
-        }
-        let Some(kernel) = kernel else {
-            if config.is_some() && !stopped && go >= Go::Tell {
-                seen.machine = self.client.machine(&seen.machine.id).set_services(self.others(&seen.machine)).await?;
-            }
-            return Ok(Standing::Not(format!("it is {}, and can be given the agent only once it runs", seen.machine.phase)));
-        };
-        let after = given.as_ref().map_or(0, |order| order.number);
-        let order = wanted.order(number(after), Some(&kernel), |_| false);
-        let ids = |order: &Order| order.fixes.iter().map(|fix| fix.id.clone()).collect::<BTreeSet<_>>();
-        let trusts = config.is_some_and(|config| config.trust == self.trust);
-        if trusts && given.is_some_and(|given| ids(&given) == ids(&order)) {
+        let ready = if stopped { wanted.mark_of_all() } else { mark };
+        if has_agent && laid.as_ref() == Some(&ready) {
             return Ok(Standing::Ready);
         }
-        if go < Go::Tell {
-            return Ok(Standing::Not(format!("it is {}, and has not been told of this", seen.machine.phase)));
+        if phase == Phase::Paused {
+            return Ok(Standing::Not("it is paused, and nothing reaches it until it goes on".into()));
         }
-        let config = Config { trust: self.trust.clone(), order: None }.ordering(&order);
-        seen.machine = self.give(&seen.machine, &config).await?;
-        seen.told = true;
+        if !how.may_tell() {
+            return Ok(Standing::Not(format!("it is {phase}, and has not been told of this")));
+        }
+        if how.lacks_rehearsal(&kernel, wanted) {
+            seen.untried = true;
+            return Ok(Standing::Not("its kernel has not been through a rehearsal of this".into()));
+        }
+        if !has_agent {
+            seen.machine = self.give(&seen.machine.id, true).await?;
+        }
+        let mut kernels = BTreeSet::from([kernel.as_str()]);
+        if stopped {
+            kernels.extend(wanted.kernels().into_iter().filter(|kernel| !how.lacks_rehearsal(kernel, wanted)));
+        }
+        for again in [true, false] {
+            let (secret, number) = self.kept(wanted, &ready, &kernels, seen.last_order()).await?;
+            /* From here on it may wake with it at any time, and nobody can know what it has until it says so. */
+            self.label(seen, &[(FIXES, None), (HURT, None), (ORDER, Some(number.to_string()))]).await?;
+            match self.lay(&seen.machine.id, Some(secret)).await {
+                Err(Error::Missing(Missing::NoSuchSecret { .. } | Missing::NoSuchStore { .. })) if again => {
+                    self.is_gone(&ready).await;
+                }
+                laid => {
+                    (seen.machine, seen.told) = (laid?, true);
+                    break;
+                }
+            }
+        }
         Ok(Standing::Ready)
     }
 
     /// Wakes a machine that sleeps without what is wanted, sees to it, and has it sleep again.
-    async fn woken(&self, seen: &mut Seen, wanted: &Wanted) -> Result<Standing> {
-        let before = self.asleep(seen, wanted, Go::Tell).await?;
-        if before == Standing::Right {
+    async fn woken(&self, seen: &mut Seen, wanted: &Wanted, how: &Manner) -> Result<Standing> {
+        let how = Manner { go: Go::Tell, ..how.clone() };
+        let before = self.asleep(seen, wanted, &how).await?;
+        if matches!(before, Standing::Right | Standing::Hurt(_)) || seen.untried || !how.may_tell() {
             return Ok(before);
         }
+        let told = seen.told;
         let handle = self.client.machine(&seen.machine.id);
-        handle.wake().wait().await.context("it does not wake")?;
-        seen.machine = handle.get().await?;
-        let now = self.running(seen, wanted, Go::Tell).await;
-        handle.hibernate().wait().await.context("it does not go back to sleep")?;
-        seen.machine = handle.get().await?;
+        seen.machine = arrived("it does not wake", handle.wake().wait()).await?;
+        let now = async {
+            seen.standing = self.running(seen, wanted, &how).await?;
+            seen.told |= told;
+            tokio::time::sleep(WOKEN_FOR).await;
+            *seen = self.look_again(seen.clone(), wanted).await;
+            anyhow::Ok(seen.standing.clone())
+        }
+        .await;
+        /* It slept, and whatever came of this, it is to sleep. */
+        seen.machine = arrived("it does not go back to sleep", handle.hibernate().wait()).await?;
         now
+    }
+
+    /// Has nothing more come of what was wanted: a machine that could not be changed yet stops trying, and one that does
+    /// not run finds no order any more. Whatever is in force stays.
+    ///
+    /// # Errors
+    ///
+    /// When the cluster does not answer, or a machine cannot be told.
+    pub async fn withdraw(&self, wanted: &Wanted) -> Result<()> {
+        let mut failed = None;
+        for machine in self.machines().await? {
+            let done = within(SEEN_WITHIN, "it cannot be told to stop trying", self.withdraw_from(machine.clone(), wanted));
+            if let Err(error) = done.await {
+                failed.get_or_insert(error.context(machine.id));
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    async fn withdraw_from(&self, machine: Machine, wanted: &Wanted) -> Result<()> {
+        let Some(kernel) = machine.labels.get(KERNEL) else { return Ok(()) };
+        if let Some((mark, _)) = ready_for(&machine)
+            && (mark == wanted.mark(kernel) || mark == wanted.mark_of_all())
+        {
+            self.lay(&machine.id, None).await?;
+        }
+        let may_be_trying = machine.phase == Phase::Running && machine.labels.contains_key(ORDER);
+        if !may_be_trying || machine.labels.contains_key(FIXES) || !self.has_agent(&machine) {
+            return Ok(());
+        }
+        let handle = self.client.machine(&machine.id);
+        let report = agent::look(&handle, &self.service, agent::STILL_THERE_WITHIN).await?;
+        let (has, told) = (ids(&report, |fix| fix.in_force), ids(&report, |fix| fix.wanted));
+        /* One that was hurt has stopped by itself, and is to remember it. */
+        if report.speaks != SPEAKS || !report.harm.is_empty() || has == told || told != wanted_ids(wanted, &report.build_id) {
+            return Ok(());
+        }
+        let fixes = has.iter().map(|id| Ordered { id: (*id).to_owned(), build_id: report.build_id.clone() }).collect();
+        let mut seen = Seen { report: Some(report.clone()), ..Seen::new(machine, Standing::Right) };
+        let number = number(seen.last_order());
+        self.label(&mut seen, &[(ORDER, Some(number.to_string()))]).await?;
+        agent::settle(&handle, &self.service, &Order { number, fixes, files: Vec::new(), wait: 0 }).await?;
+        Ok(())
     }
 }
 
@@ -324,21 +540,43 @@ mod tests {
 
     use super::*;
 
+    fn report(fixes: &[(&str, bool, bool)]) -> Report {
+        let fix = |&(id, wanted, in_force): &(&str, bool, bool)| Fix { id: id.into(), wanted, in_force, ..Fix::default() };
+        Report { build_id: "aa".into(), fixes: fixes.iter().map(fix).collect(), ..Report::default() }
+    }
+
     #[test]
-    fn only_new_trouble_counts() {
-        assert_eq!(hurt(0, 1 << 12), None, "a module of ours always sets this one");
-        assert_eq!(hurt(1 << 9, 1 << 9 | 1 << 12), None, "it had warned before");
-        assert!(hurt(1 << 9, 1 << 9 | 1 << 7).is_some_and(|why| why.contains("fault")));
-        assert!(hurt(0, 1 << 9).is_some_and(|why| why.contains("warned")));
+    fn a_machine_is_right_with_all_that_is_wanted_and_no_more() {
+        let wanted = Wanted::of_ids(&[("hf_1", "aa"), ("hf_9", "bb")]);
+        assert_eq!(judge(&report(&[("hf_1", true, true)]), &wanted), Standing::Right);
+        for not in [&[][..], &[("hf_1", true, false)], &[("hf_1", true, true), ("hf_2", false, true)], &[("hf_1", false, true)]] {
+            assert!(matches!(judge(&report(not), &wanted), Standing::Not(_)), "{not:?}");
+        }
+        let troubled = Report { trouble: "a task is in the way".into(), ..report(&[("hf_1", true, true)]) };
+        assert_eq!(judge(&troubled, &wanted), Standing::Not("a task is in the way".into()));
+    }
+
+    #[test]
+    fn a_machine_that_was_hurt_is_told_only_to_do_without() {
+        let hurt = Report { harm: "its kernel warned".into(), ..report(&[("hf_1", true, true), ("hf_2", true, true)]) };
+        let stands = |wanted: &[(&str, &str)]| judge(&hurt, &Wanted::of_ids(wanted));
+        assert!(matches!(stands(&[("hf_1", "aa"), ("hf_2", "aa")]), Standing::Hurt(_)));
+        assert!(matches!(stands(&[("hf_1", "aa"), ("hf_2", "aa"), ("hf_3", "aa")]), Standing::Hurt(_)), "more is no remedy");
+        assert!(matches!(stands(&[("hf_1", "aa")]), Standing::Not(_)));
+        assert!(matches!(stands(&[]), Standing::Not(_)));
     }
 
     #[test]
     fn a_kernel_that_fails_the_test_of_a_fix_does_not_have_it() {
-        let fix = |probe: Probe| Fix { id: "hf_1".into(), wanted: true, in_force: true, probe: probe.into(), ..Fix::default() };
-        let report = |probe: Probe| Report { fixes: vec![fix(probe)], ..Report::default() };
-        assert_eq!(unfixed(&report(Probe::Fixed)), None);
-        assert_eq!(unfixed(&report(Probe::None)), None);
-        assert_eq!(unfixed(&report(Probe::Vulnerable)), Some("hf_1"));
+        let with = |probe: Probe| {
+            let mut report = report(&[("hf_1", true, true)]);
+            report.fixes[0].probe = probe.into();
+            report
+        };
+        assert_eq!(unfixed(&with(Probe::Fixed)), None);
+        assert_eq!(unfixed(&with(Probe::None)), None);
+        assert_eq!(unfixed(&with(Probe::Vulnerable)), Some("hf_1"));
+        assert!(matches!(judge(&with(Probe::Vulnerable), &Wanted::of_ids(&[("hf_1", "aa")])), Standing::Hurt(_)));
     }
 
     #[test]

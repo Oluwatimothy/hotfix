@@ -5,21 +5,37 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use virtax::{Arrival, Block, DiskId, Egress, Machine, Net, Phase, Point, PointId, PointState};
+use virtax::{Block, DiskId, Egress, Error, Machine, Net, Phase, Point, PointId, PointState};
 
-use crate::Fleet;
+use crate::{Fleet, arrived, within};
 
 const NAME: &str = "hotfix copy";
-/// On everything of a copy: which run of ours made it, and the how manieth of that run it is.
+/// On everything of a copy: which run of ours made it, the how manieth of that run it is, and after a dot when nobody can
+/// need it any more, in seconds since 1970. One that is there still was left behind.
 const LABEL: &str = "hotfix.copy";
-/// No copy is needed for this long: one that is older was left behind.
-const LEFT_BEHIND: Duration = Duration::from_secs(15 * 60);
+/// The longest that a copy is needed for, besides the time that it is to run on for.
+const NEEDED: Duration = Duration::from_secs(15 * 60);
+/// The longest that it takes to make a copy, or to take one away.
+const MADE_WITHIN: Duration = Duration::from_secs(180);
 
 pub fn is_copy(machine: &Machine) -> bool {
-    machine.labels.contains_key(LABEL)
+    is_of_copy(&machine.labels)
+}
+
+pub(crate) fn is_of_copy(labels: &BTreeMap<String, String>) -> bool {
+    labels.contains_key(LABEL)
+}
+
+fn since_1970(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Whether a thing with this label was left behind.
+fn is_over(label: &str, now: SystemTime) -> bool {
+    label.rsplit_once('.').and_then(|(_, until)| until.parse().ok()).is_none_or(|until| since_1970(now) > until)
 }
 
 /// A copy that runs. It is there until [`Fleet::discard`].
@@ -31,23 +47,25 @@ pub struct Copy {
 }
 
 impl Fleet {
-    fn new_label(&self) -> String {
+    fn new_label(&self, needed: Duration) -> String {
         static MADE: AtomicU64 = AtomicU64::new(0);
-        format!("{}-{}", self.run, MADE.fetch_add(1, Ordering::Relaxed))
+        let until = since_1970(SystemTime::now() + needed + NEEDED);
+        format!("{}-{}.{until}", self.run, MADE.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Copies a machine, awake or asleep. One that is awake goes on after an instant.
+    /// Copies a machine, awake or asleep, to have the copy run on for as long as `needed`. One that is awake goes on after
+    /// an instant.
     ///
     /// # Errors
     ///
     /// When any part of it cannot be made. What was made is taken away again.
-    pub async fn copy_of(&self, machine: &Machine) -> Result<Copy> {
-        let label = self.new_label();
-        let copy = async {
+    pub async fn copy_of(&self, machine: &Machine, needed: Duration) -> Result<Copy> {
+        let label = self.new_label(needed);
+        let copy = within(MADE_WITHIN, "it takes too long", async {
             let point = self.client.machine(&machine.id).capture().name(NAME).label(LABEL, &label).await?;
             self.start(&point.id, &label).await
-        }
-        .await;
+        });
+        let copy = copy.await;
         self.or_nothing(copy, label).await.with_context(|| format!("{} cannot be copied", machine.id))
     }
 
@@ -56,9 +74,9 @@ impl Fleet {
     /// # Errors
     ///
     /// As [`Fleet::copy_of`].
-    pub async fn copy_from(&self, point: &PointId) -> Result<Copy> {
-        let label = self.new_label();
-        let copy = self.start(point, &label).await;
+    pub async fn copy_from(&self, point: &PointId, needed: Duration) -> Result<Copy> {
+        let label = self.new_label(needed);
+        let copy = within(MADE_WITHIN, "it takes too long", self.start(point, &label)).await;
         self.or_nothing(copy, label).await.with_context(|| format!("no machine can be made from {point}"))
     }
 
@@ -66,7 +84,7 @@ impl Fleet {
         match copy {
             Ok(machine) => Ok(Copy { machine, label }),
             Err(error) => {
-                self.take_away(|of, _| of == label).await.context("and what was made for it cannot be taken away")?;
+                self.take_away(|of| of == label).await.context("and what was made for it cannot be taken away")?;
                 Err(error)
             }
         }
@@ -87,11 +105,7 @@ impl Fleet {
                 create = create.net(Net::new(&net.name, &network.id).egress(Egress::Nothing));
             }
         }
-        match create.wait().await? {
-            Arrival::Arrived(machine) => Ok(machine),
-            Arrival::CalledOff { why, .. } => bail!("the copy did not start: {why}"),
-            _ => bail!("somebody else asked something of the copy"),
-        }
+        arrived("the copy does not start", create.wait()).await
     }
 
     pub(crate) async fn ready(&self, point: &PointId) -> Result<Point> {
@@ -115,7 +129,7 @@ impl Fleet {
     ///
     /// When some of it stays.
     pub async fn discard(&self, copy: Copy) -> Result<()> {
-        self.take_away(|of, _| of == copy.label).await?;
+        self.take_away(|of| of == copy.label).await?;
         Ok(())
     }
 
@@ -125,12 +139,11 @@ impl Fleet {
     ///
     /// When some of it stays.
     pub async fn discard_all(&self) -> Result<()> {
-        /* What was asked for last may still be on its way. */
-        for _ in 0..5 {
+        /* What was asked for last may still be on its way, and then it is not there yet to be taken away. */
+        let mut without = 0;
+        while without < 3 {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if self.take_away(|of, _| of.starts_with(&self.run)).await? == 0 {
-                break;
-            }
+            without = if self.take_away(|of| of.starts_with(&self.run)).await? == 0 { without + 1 } else { 0 };
         }
         Ok(())
     }
@@ -142,39 +155,55 @@ impl Fleet {
     /// When some of it stays.
     pub async fn discard_left_behind(&self) -> Result<usize> {
         let now = SystemTime::now();
-        self.take_away(|_, made| made.and_then(|made| now.duration_since(made).ok()).is_some_and(|age| age > LEFT_BEHIND)).await
+        self.take_away(|of| is_over(of, now)).await
     }
 
-    /// Takes away everything of the copies that `these` says so of, by their label and when they were made. How many
-    /// things that was.
-    async fn take_away(&self, these: impl Fn(&str, Option<SystemTime>) -> bool) -> Result<usize> {
-        let these = |labels: &BTreeMap<String, String>, made| labels.get(LABEL).is_some_and(|of| these(of, made));
-        let (machines, points) = tokio::try_join!(async { self.client.machines().list().name(NAME).await }, async {
-            self.client.points().list().name(NAME).await
-        },)?;
-        let mut count = 0;
-        for machine in machines.iter().filter(|machine| these(&machine.labels, machine.made)) {
+    /// Takes away everything of the copies that `these` says so of, by their label. How many things that was. What cannot
+    /// be taken away does not keep the rest.
+    async fn take_away(&self, these: impl Fn(&str) -> bool) -> Result<usize> {
+        within(MADE_WITHIN, "copies cannot be taken away", self.take_all_away(these)).await
+    }
+
+    async fn take_all_away(&self, these: impl Fn(&str) -> bool) -> Result<usize> {
+        let these = |labels: &BTreeMap<String, String>| labels.get(LABEL).is_some_and(|of| these(of));
+        let (mut count, mut failed) = (0, None);
+        let mut done = |gone: Result<(), Error>| match gone {
+            /* Whoever else took it away did what we were to do. */
+            Ok(()) | Err(Error::Missing(_)) => count += 1,
+            Err(error) => drop(failed.get_or_insert(error)),
+        };
+        for machine in self.client.machines().list().name(NAME).await?.iter().filter(|machine| these(&machine.labels)) {
             let handle = self.client.machine(&machine.id);
             if machine.phase != Phase::Stopped {
-                handle.stop().force().wait().await?;
+                /* One that does not stop cannot be removed either, and that says why. */
+                let _ = handle.stop().force().wait().await;
             }
-            handle.remove().await?;
-            count += 1;
+            done(handle.remove().await.map(drop));
         }
-        for disk in self.client.disks().list().name(NAME).await?.iter().filter(|disk| these(&disk.labels, disk.made)) {
-            self.client.disk(&disk.id).remove().await?;
-            count += 1;
+        for disk in self.client.disks().list().name(NAME).await?.iter().filter(|disk| these(&disk.labels)) {
+            done(self.client.disk(&disk.id).remove().await.map(drop));
         }
-        for point in points.iter().filter(|point| these(&point.labels, point.made)) {
-            self.client.point(&point.id).remove().await?;
-            count += 1;
+        for point in self.client.points().list().name(NAME).await?.iter().filter(|point| these(&point.labels)) {
+            done(self.client.point(&point.id).remove().await.map(drop));
         }
-        for network in
-            self.client.networks().list().name(NAME).await?.iter().filter(|network| these(&network.labels, network.made))
-        {
-            self.client.network(&network.id).remove().await?;
-            count += 1;
+        for network in self.client.networks().list().name(NAME).await?.iter().filter(|network| these(&network.labels)) {
+            done(self.client.network(&network.id).remove().await.map(drop));
         }
-        Ok(count)
+        match failed {
+            Some(error) => Err(error.into()),
+            None => Ok(count),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_is_left_behind_once_its_time_is_over() {
+        let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+        assert!(!is_over("1f-2-0.1000", at(1000)) && is_over("1f-2-0.1000", at(1001)));
+        assert!(is_over("1f-2-0", at(0)), "one from before there were times on them");
     }
 }

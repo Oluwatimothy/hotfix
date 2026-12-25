@@ -10,14 +10,13 @@ use anyhow::{Context, Result};
 use hotfix_fix::{Manifest, Trust};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval};
 use virtax::{Error, MachineId};
 use virtax_client::api::cluster::event::What;
 use virtax_client::api::cluster::{Event, EventsRequest, changed};
 
-use crate::roll::kernel;
-use crate::{Fleet, Go, Halt, Manner, Rehearsed, Rolled, Said, Seen, Standing, Tried, Wanted};
+use crate::{Fleet, Go, Halt, Manner, Rehearsed, Rolled, Said, Seen, Standing, Wanted};
 
 const LOOKS_AT_THE_DIRECTORY: Duration = Duration::from_millis(500);
 /// Everything is looked at again this often, whatever virtax said or did not say.
@@ -80,7 +79,7 @@ impl From<&Seen> for Row {
         Self {
             name: seen.machine.name.clone(),
             phase: seen.machine.phase.to_string(),
-            kernel: kernel(seen).map(ToOwned::to_owned),
+            kernel: seen.kernel().map(ToOwned::to_owned),
             standing,
             why: why.to_owned(),
             in_force: in_force.collect(),
@@ -107,9 +106,8 @@ enum Found {
     Gone(MachineId),
     /// It could not be looked at, and is among those looked at later.
     Unknown(MachineId),
-    There(Box<Seen>),
-    /// Its kernel has not been tried with what is wanted.
-    Untried(Box<Seen>),
+    /// With the word that ends what was wanted when it was looked at.
+    There(Box<Seen>, Halt),
 }
 
 /// Keeps a fleet as a directory says, for as long as it runs.
@@ -125,12 +123,12 @@ struct Now {
     wanted: Wanted,
     /// The directory as it was read last.
     read: Option<Vec<(PathBuf, u64, SystemTime)>>,
-    tried: Tried,
-    /// Of what is wanted now: each time that changes there is a new one.
-    halt: Halt,
+    /// How to go about what is wanted now. Its halt is a new one each time that changes.
+    manner: Manner,
     /// Whether all is to be gone through once nothing else is under way.
     due: bool,
-    rolling: Option<(Halt, JoinHandle<Result<Rolled>>)>,
+    /// What goes through all, one at a time. It ends when this is dropped, as does what sees to single machines.
+    rolling: JoinSet<(Halt, Result<Rolled>)>,
     at_work: JoinSet<Found>,
     /// Machines that are being seen to, and whether something more happened to them since that began.
     busy: BTreeMap<MachineId, bool>,
@@ -144,10 +142,9 @@ impl Keep {
         let mut now = Now {
             wanted: Wanted::default(),
             read: None,
-            tried: self.manner.tried.clone().unwrap_or_default(),
-            halt: Halt::default(),
+            manner: self.manner.clone(),
             due: false,
-            rolling: None,
+            rolling: JoinSet::new(),
             at_work: JoinSet::new(),
             busy: BTreeMap::new(),
         };
@@ -167,21 +164,26 @@ impl Keep {
                     }
                 },
                 Some(said) = said.recv() => self.show(&said),
-                Some(found) = now.at_work.join_next() => if let Ok(found) = found { self.found(found, &mut now) },
-                (halt, rolled) = async {
-                    let (halt, rolling) = now.rolling.as_mut().expect("a rollout");
-                    (halt.clone(), rolling.await)
-                }, if now.rolling.is_some() => {
-                    now.rolling = None;
+                Some(found) = now.at_work.join_next() => match found {
+                    Ok(found) => self.found(found, &mut now),
+                    /* Which machine that was is not known any more, so all of them are free to be seen to. */
+                    Err(error) => {
+                        eprintln!("hotfix itself failed on a machine: {error}");
+                        now.busy.clear();
+                        now.due = true;
+                    }
+                },
+                Some(rolled) = now.rolling.join_next() => {
                     while let Ok(said) = said.try_recv() {
                         self.show(&said);
                     }
-                    self.rolled(rolled.map_err(Into::into).and_then(|rolled| rolled), &halt, &now);
+                    let (halt, rolled) = rolled.unwrap_or_else(|error| (Halt::default(), Err(error.into())));
+                    self.rolled(rolled, &halt, &now);
                 }
                 _ = directory.tick() => self.look_at_the_directory(&mut now),
                 _ = all.tick() => now.due = true,
             }
-            if now.due && now.rolling.is_none() && !now.halt.is_called() && !now.wanted.is_empty() {
+            if now.due && now.rolling.is_empty() && !now.wanted.is_empty() {
                 now.due = false;
                 self.roll(&mut now, &says);
             }
@@ -227,9 +229,10 @@ impl Keep {
             return;
         }
         now.busy.insert(id.clone(), false);
-        let (fleet, wanted, tried, go) = (self.fleet.clone(), now.wanted.clone(), now.tried.clone(), self.manner.go);
-        let rehearses = self.manner.tried.is_some();
-        let may = !now.halt.is_called() && !now.wanted.is_empty();
+        let (fleet, wanted) = (self.fleet.clone(), now.wanted.clone());
+        /* Before there is anything wanted, nothing is known of what is not. */
+        let how = if wanted.is_empty() { Manner::only(Go::Look) } else { now.manner.clone() };
+        let halt = now.manner.halt.clone();
         now.at_work.spawn(async move {
             let machine = match fleet.client.machine(&id).get().await {
                 Ok(machine) if !crate::copy::is_copy(&machine) => machine,
@@ -239,38 +242,36 @@ impl Keep {
                     return Found::Unknown(id);
                 }
             };
-            let first = if may { Go::Meet } else { Go::Look };
-            let seen = fleet.see(machine, &wanted, first).await;
-            if !may || !matches!(seen.standing, Standing::Not(_)) {
-                return Found::There(Box::new(seen));
+            let mut seen = fleet.see(machine, &wanted, &how).await;
+            if seen.told && seen.standing.is_well() {
+                tokio::time::sleep(how.soak).await;
+                seen = fleet.look_again(seen, &wanted).await;
             }
-            let known = kernel(&seen).is_some_and(|kernel| tried.has(kernel, &wanted));
-            if rehearses && !known {
-                return Found::Untried(Box::new(seen));
-            }
-            Found::There(Box::new(fleet.see(seen.machine, &wanted, go).await))
+            Found::There(Box::new(seen), halt)
         });
     }
 
     fn found(&self, found: Found, now: &mut Now) {
         let id = match &found {
             Found::Gone(id) | Found::Unknown(id) => id.clone(),
-            Found::There(seen) | Found::Untried(seen) => seen.machine.id.clone(),
+            Found::There(seen, _) => seen.machine.id.clone(),
         };
         match &found {
             Found::Gone(id) => {
                 self.board.send_if_modified(|board| board.machines.remove(id.as_str()).is_some());
             }
             Found::Unknown(_) => {}
-            Found::There(seen) => {
+            Found::There(seen, halt) => {
                 self.row(seen);
-                if matches!(seen.standing, Standing::Hurt(_)) {
-                    self.halt(now, HURT);
+                if seen.untried {
+                    now.due = true;
                 }
-            }
-            Found::Untried(seen) => {
-                self.row(seen);
-                now.due = true;
+                if matches!(seen.standing, Standing::Hurt(_)) {
+                    /* Those that have not carried it out yet are to stop trying. Or it was something else that did this,
+                     * and what is wanted by now may be just what mends it. */
+                    now.due |= *halt != now.manner.halt || !halt.is_called();
+                    self.halt(now, halt, HURT);
+                }
             }
         }
         if now.busy.remove(&id) == Some(true) {
@@ -278,8 +279,12 @@ impl Keep {
         }
     }
 
-    fn halt(&self, now: &Now, why: &str) {
-        now.halt.call();
+    /// Has nothing more come of what is wanted, if that is what was found to be no good, and not something before it.
+    fn halt(&self, now: &Now, of: &Halt, why: &str) {
+        if *of != now.manner.halt {
+            return;
+        }
+        of.call();
         self.board.send_modify(|board| {
             board.halted.get_or_insert_with(|| why.to_owned());
         });
@@ -301,32 +306,36 @@ impl Keep {
         }
     }
 
+    /// Goes through all machines. Once there is a halt they are only looked at, so that what is shown stays true.
     fn roll(&self, now: &mut Now, says: &mpsc::Sender<Said>) {
         let (fleet, wanted, says) = (self.fleet.clone(), now.wanted.clone(), says.clone());
-        let tried = self.manner.tried.as_ref().map(|_| now.tried.clone());
-        let manner = Manner { halt: now.halt.clone(), tried, ..self.manner.clone() };
-        let board = self.board.clone();
-        board.send_modify(|board| board.rolling = true);
-        let rolling = tokio::spawn(async move {
-            let machines = fleet.machines().await?;
-            /* That one was removed may have gone unheard. */
-            let there = machines.iter().map(|machine| machine.id.as_str()).collect::<BTreeSet<_>>();
-            board.send_modify(|board| board.machines.retain(|id, _| there.contains(id.as_str())));
-            fleet.roll(machines, &wanted, &manner, &says).await
+        let (manner, board) = (now.manner.clone(), self.board.clone());
+        board.send_modify(|board| board.rolling = !manner.halt.is_called());
+        now.rolling.spawn(async move {
+            let rolled = async {
+                /* Neither keeps anybody from being fixed. */
+                let (copies, orders) = tokio::join!(fleet.discard_left_behind(), fleet.forget_orders());
+                for error in copies.err().into_iter().chain(orders.err()) {
+                    eprintln!("something that is of no use any more is still there: {error:#}");
+                }
+                let machines = fleet.machines().await?;
+                /* That one was removed may have gone unheard. */
+                let there = machines.iter().map(|machine| machine.id.as_str()).collect::<BTreeSet<_>>();
+                board.send_modify(|board| board.machines.retain(|id, _| there.contains(id.as_str())));
+                fleet.roll(machines, &wanted, &manner, &says).await
+            };
+            (manner.halt.clone(), rolled.await)
         });
-        now.rolling = Some((now.halt.clone(), rolling));
     }
 
     fn rolled(&self, rolled: Result<Rolled>, halt: &Halt, now: &Now) {
         let broke_off = match &rolled {
-            /* A machine that is hurt is so whatever is wanted by now. */
             Ok(rolled) if rolled.hurt > 0 => {
-                self.halt(now, HURT);
+                self.halt(now, halt, HURT);
                 None
             }
-            /* But a rehearsal says nothing of what was not rehearsed. */
-            Ok(_) if halt.is_called() && *halt == now.halt => {
-                self.halt(now, "the rehearsal did not go well");
+            Ok(_) if halt.is_called() => {
+                self.halt(now, halt, "the rehearsal did not go well");
                 None
             }
             Ok(_) => None,
@@ -353,13 +362,15 @@ impl Keep {
             }
             Ok(wanted) => {
                 self.trouble(None);
-                self.board.send_modify(|board| {
-                    board.fixes = wanted.manifests().collect();
-                    board.halted = None;
-                });
-                /* What is under way for what was wanted before goes no further. */
-                now.halt.call();
-                (now.wanted, now.halt, now.due) = (wanted, Halt::default(), true);
+                /* A file that was only touched, or renamed, is no reason to try again what was no good. */
+                if wanted.mark_of_all() != now.wanted.mark_of_all() || now.wanted.is_empty() {
+                    /* What is under way for what was wanted before goes no further. */
+                    now.manner.halt.call();
+                    now.manner.halt = Halt::default();
+                    self.board.send_modify(|board| board.halted = None);
+                }
+                self.board.send_modify(|board| board.fixes = wanted.manifests().collect());
+                (now.wanted, now.due) = (wanted, true);
             }
             Err(error) => self.trouble(Some(format!("{error:#}"))),
         }

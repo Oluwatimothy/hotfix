@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail};
 use hotfix_agent::proto::{Order, Ordered};
 use hotfix_fix::{Fix, Manifest, Trust, part_of};
 
@@ -25,8 +25,9 @@ impl Wanted {
     ///
     /// # Errors
     ///
-    /// When one is not signed by who is trusted, or two for one kernel change the same function: each of the two was
-    /// made of the kernel without the other, so that no order of the two has both.
+    /// When one is not signed by who is trusted, or two for one kernel change the same source file. Each of the two was
+    /// made of the kernel without the other, and the compiler takes a file as a whole: a function may have another one's
+    /// code in it, or count on what registers it leaves alone.
     pub fn read(directory: &Path, trust: &Trust) -> Result<Self> {
         let mut files = Vec::new();
         for entry in fs::read_dir(directory).with_context(|| format!("{} cannot be read", directory.display()))? {
@@ -51,14 +52,10 @@ impl Wanted {
         let mut changed = BTreeMap::new();
         for one in &fixes {
             for function in &one.manifest.functions {
-                let before = changed.insert((&one.manifest.kernel, function.address), &one.manifest.name);
-                ensure!(
-                    before.is_none(),
-                    "{:?} and {:?} both change {}: forge one fix of the two",
-                    before.map(String::as_str).unwrap_or_default(),
-                    one.manifest.name,
-                    function.name
-                );
+                let before = changed.insert((&one.manifest.kernel.build_id, &function.file), &one.manifest);
+                if let Some(other) = before.filter(|other| other.id != one.manifest.id) {
+                    bail!("{:?} and {:?} both change {}: forge one fix of the two", other.name, one.manifest.name, function.file);
+                }
             }
         }
         Ok(Self(fixes))
@@ -74,10 +71,19 @@ impl Wanted {
         self.0.is_empty()
     }
 
-    /// Those that the kernel with this build id is to have, or that any is for a kernel that is not known.
-    pub fn for_kernel<'fixes>(&'fixes self, build_id: Option<&'fixes str>) -> impl Iterator<Item = &'fixes One> {
-        let its = move |one: &&One| build_id.is_none_or(|id| one.manifest.kernel.build_id == id);
-        self.0.iter().filter(its).filter(|one| one.manifest.needless.is_none())
+    /// Those that the kernel with this build id is to have.
+    pub fn for_kernel(&self, build_id: &str) -> impl Iterator<Item = &One> {
+        self.for_kernels(move |kernel| kernel == build_id)
+    }
+
+    fn for_kernels(&self, is_one: impl Fn(&str) -> bool) -> impl Iterator<Item = &One> {
+        self.0.iter().filter(move |one| one.manifest.needless.is_none() && is_one(&one.manifest.kernel.build_id))
+    }
+
+    /// The build ids of the kernels that there is anything for.
+    #[must_use]
+    pub fn kernels(&self) -> BTreeSet<&str> {
+        self.for_kernels(|_| true).map(|one| one.manifest.kernel.build_id.as_str()).collect()
     }
 
     /// The names of the fixes that there is no file of for this kernel, though there is for another. A file that says
@@ -91,21 +97,32 @@ impl Wanted {
         &names(false) - &names(true)
     }
 
-    /// The fixes in a few letters: the same for the same fixes, whatever else there is.
+    /// The fixes for one kernel in a few letters: the same for the same fixes, whatever else there is.
     #[must_use]
     pub fn mark(&self, build_id: &str) -> String {
-        let ids = self.for_kernel(Some(build_id)).map(|one| one.manifest.id.as_str()).collect::<Vec<_>>();
-        part_of(ids.join(" ").as_bytes()).sha256[..16].to_owned()
+        mark(self.for_kernel(build_id))
     }
 
-    /// The order that has a machine's kernel be as this says, with the files of the fixes that `has` does not have.
-    pub fn order(&self, number: u64, build_id: Option<&str>, has: impl Fn(&str) -> bool) -> Order {
+    /// The same of the fixes for all kernels.
+    #[must_use]
+    pub fn mark_of_all(&self) -> String {
+        mark(self.for_kernels(|_| true))
+    }
+
+    /// The order that has machines with one of these kernels be as this says, with the files of the fixes that `has` does
+    /// not have.
+    pub fn order(&self, number: u64, is_one: impl Fn(&str) -> bool, has: impl Fn(&str) -> bool) -> Order {
         let fixes = self
-            .for_kernel(build_id)
+            .for_kernels(&is_one)
             .map(|one| Ordered { id: one.manifest.id.clone(), build_id: one.manifest.kernel.build_id.clone() });
-        let files = self.for_kernel(build_id).filter(|one| !has(&one.manifest.id)).map(|one| &*one.file);
+        let files = self.for_kernels(&is_one).filter(|one| !has(&one.manifest.id)).map(|one| &*one.file);
         Order { number, fixes: fixes.collect(), files: pack(files), wait: 0 }
     }
+}
+
+fn mark<'fixes>(fixes: impl Iterator<Item = &'fixes One>) -> String {
+    let ids = fixes.map(|one| one.manifest.id.as_str()).collect::<Vec<_>>();
+    part_of(ids.join(" ").as_bytes()).sha256[..16].to_owned()
 }
 
 /// The files as an order has them.
@@ -124,9 +141,16 @@ mod tests {
 
     use super::*;
 
+    impl Wanted {
+        /// For the tests of others: fixes of these ids for these kernels.
+        pub fn of_ids(fixes: &[(&str, &str)]) -> Self {
+            Self::of((0u64..).zip(fixes).map(|(at, (id, build_id))| one(id, id, build_id, at)).collect()).expect("they differ")
+        }
+    }
+
     fn one(id: &str, name: &str, build_id: &str, address: u64) -> One {
         let module = Module { part: part_of(b""), imports: BTreeMap::new() };
-        let function = Function { name: "f".into(), file: "f.c".into(), address, size: 16, new_size: 16 };
+        let function = Function { name: "f".into(), file: format!("{address}.c"), address, size: 16, new_size: 16 };
         let manifest = Manifest {
             id: id.into(),
             name: name.into(),
@@ -146,10 +170,11 @@ mod tests {
     #[test]
     fn a_machine_is_ordered_what_is_for_its_kernel() -> Result<()> {
         let wanted = Wanted::of(vec![one("hf_1", "keys", "aa", 1), one("hf_2", "keys", "bb", 1), one("hf_3", "pipe", "aa", 2)])?;
-        let order = wanted.order(9, Some("aa"), |id| id == "hf_1");
+        let order = wanted.order(9, |kernel| kernel == "aa", |id| id == "hf_1");
         assert_eq!(order.fixes.iter().map(|fix| &*fix.id).collect::<Vec<_>>(), ["hf_1", "hf_3"]);
         assert_eq!(zstd::bulk::decompress(&order.files, 99)?, b"\x04\0\0\0hf_3", "it has the other");
-        assert_eq!(wanted.order(9, None, |_| false).fixes.len(), 3, "whichever kernel it turns out to have");
+        assert_eq!(wanted.order(9, |_| true, |_| false).fixes.len(), 3, "whichever kernel it turns out to have");
+        assert_eq!(wanted.kernels().into_iter().collect::<Vec<_>>(), ["aa", "bb"]);
         assert_eq!(wanted.not_made_for("bb").into_iter().collect::<Vec<_>>(), ["pipe"]);
         assert_ne!(wanted.mark("aa"), wanted.mark("bb"));
         Ok(())
@@ -163,13 +188,13 @@ mod tests {
         let wanted = Wanted::of(vec![one("hf_1", "keys", "aa", 1), has_it])?;
         assert!(wanted.not_made_for("bb").is_empty() && wanted.not_made_for("aa").is_empty());
         assert_eq!(wanted.not_made_for("cc").into_iter().collect::<Vec<_>>(), ["keys"]);
-        assert!(wanted.order(9, Some("bb"), |_| false).fixes.is_empty());
-        assert_eq!(wanted.order(9, None, |_| false).fixes.len(), 1);
+        assert!(wanted.order(9, |kernel| kernel == "bb", |_| false).fixes.is_empty());
+        assert_eq!(wanted.order(9, |_| true, |_| false).fixes.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn two_fixes_of_one_function_are_refused() {
+    fn two_fixes_of_one_file_are_refused() {
         assert!(Wanted::of(vec![one("hf_1", "a", "aa", 1), one("hf_2", "b", "aa", 1)]).is_err());
         assert!(Wanted::of(vec![one("hf_1", "a", "aa", 1), one("hf_2", "a", "bb", 1)]).is_ok());
     }

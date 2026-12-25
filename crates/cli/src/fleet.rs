@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
 use hotfix_fix::Trust;
-use hotfix_fleet::{Fleet, Go, Manner, Phase, Rehearsed, Rolled, Said, Seen, Standing, Wanted};
+use hotfix_fleet::{Fleet, Go, Manner, Phase, Point, Rehearsed, Rolled, Said, Seen, Standing, Wanted};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
@@ -18,20 +18,33 @@ impl WantedArgs {
         Wanted::read(&self.fixes, &Trust::read(self.trust()?.iter().map(String::as_str))?)
     }
 
+    /// As [`Self::read`], for what makes no sense with nothing. A build that failed leaves an empty directory too.
+    fn read_some(&self) -> Result<Wanted> {
+        let wanted = self.read()?;
+        ensure!(!wanted.is_empty(), "{} has no fixes in it", self.fixes.display());
+        Ok(wanted)
+    }
+
     pub async fn fleet(&self) -> Result<Fleet> {
         Fleet::from_env(&self.service, self.trust()?).await
     }
 }
 
-/// Does `work`, and if it is interrupted takes away the copies of machines that it may have running.
+/// Does `work`, and if it fails or is interrupted takes away the copies of machines that it may have running.
 pub async fn cleanly<Done>(fleet: &Fleet, work: impl Future<Output = Result<Done>>) -> Result<Done> {
-    let left = fleet.discard_left_behind().await?;
-    if left > 0 {
-        eprintln!("took away {left} things of copies that an earlier run left behind");
+    match fleet.discard_left_behind().await {
+        Ok(0) => {}
+        Ok(left) => eprintln!("took away {left} things of copies that an earlier run left behind"),
+        Err(error) => eprintln!("copies that an earlier run left behind are still there: {error:#}"),
     }
     let mut ended = signal(SignalKind::terminate())?;
     tokio::select! {
-        done = work => done,
+        done = work => {
+            if done.is_err() {
+                fleet.discard_all().await?;
+            }
+            done
+        }
         _ = tokio::signal::ctrl_c() => stopped(fleet).await,
         _ = ended.recv() => stopped(fleet).await,
     }
@@ -55,7 +68,9 @@ fn line(seen: &Seen) -> String {
             let still =
                 last.map(|last| format!(", stood still for {:.0} us", Duration::from_nanos(last.stopped_ns).as_secs_f64() * 1e6));
             let asleep = if machine.phase == Phase::Running { "" } else { ", and asleep again" };
-            format!("{count} in force{}{asleep}", still.unwrap_or_default())
+            let unkept = report.filter(|report| !report.unkept.is_empty());
+            let forgets = unkept.map(|report| format!(", but a restart would lose them: {}", report.unkept));
+            format!("{count} in force{}{asleep}{}", still.unwrap_or_default(), forgets.unwrap_or_default())
         }
         Standing::Ready => {
             format!("{}, gets them as it {}", machine.phase, if machine.phase == Phase::Stopped { "starts" } else { "wakes" })
@@ -67,8 +82,13 @@ fn line(seen: &Seen) -> String {
 
 fn rehearsal(rehearsed: &Rehearsed) -> String {
     let kernel = rehearsed.kernel.get(..12).unwrap_or("unknown");
-    let how = if rehearsed.went_well() { "went well".to_owned() } else { format!("did NOT go well: {}", rehearsed.standing) };
-    format!("rehearsal on a copy of {}, kernel {kernel}: {how}  ({:.0} ms)", rehearsed.of, rehearsed.took.as_secs_f64() * 1e3)
+    let how = match &rehearsed.standing {
+        _ if rehearsed.fixes == 0 => "there is nothing for it to try".to_owned(),
+        standing if standing.is_well() => "went well".to_owned(),
+        standing => format!("did NOT go well: {standing}"),
+    };
+    let took = rehearsed.took.as_secs_f64() * 1e3;
+    format!("rehearsal of {} on a copy of {}, kernel {kernel}: {how}  ({took:.0} ms)", rehearsed.fixes, rehearsed.of)
 }
 
 fn printing() -> (mpsc::Sender<Said>, tokio::task::JoinHandle<()>) {
@@ -89,7 +109,7 @@ fn printing() -> (mpsc::Sender<Said>, tokio::task::JoinHandle<()>) {
 fn sum(rolled: &Rolled) -> ExitCode {
     let mut parts = vec![format!("{} as wanted", rolled.right), format!("{} ready for when they wake", rolled.ready)];
     for (count, what) in [
-        (rolled.open, "still open, for nobody forged a fix for their kernel"),
+        (rolled.open, "still open, for nobody forged all fixes for their kernel"),
         (rolled.not, "not yet as wanted"),
         (rolled.hurt, "hurt"),
         (rolled.beyond, "left alone"),
@@ -122,20 +142,28 @@ pub async fn roll(args: &WantedArgs, undo_all: bool, how: &Manner) -> Result<Exi
 
 #[tokio::main]
 pub async fn rehearse(args: &WantedArgs, on: &str, soak: Duration) -> Result<ExitCode> {
-    let (fleet, wanted) = (args.fleet().await?, args.read()?);
+    let (fleet, wanted) = (args.fleet().await?, args.read_some()?);
     let work = async { fleet.rehearse(&fleet.client.machine(on).get().await?, &wanted, soak).await };
     let rehearsed = cleanly(&fleet, work).await?;
     println!("{}", rehearsal(&rehearsed));
-    Ok(if rehearsed.went_well() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(if rehearsed.went_well() && rehearsed.fixes > 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 #[tokio::main]
 pub async fn bake(args: &WantedArgs, points: &[String], soak: Duration) -> Result<ExitCode> {
-    let (fleet, wanted) = (args.fleet().await?, args.read()?);
+    let (fleet, wanted) = (args.fleet().await?, args.read_some()?);
     cleanly(&fleet, async {
-        let mut stale = fleet.stale_points(&wanted).await?;
+        let is = |point: &Point, asked: &String| *asked == point.id.as_str() || *asked == point.name;
         if !points.is_empty() {
-            stale.retain(|point| points.iter().any(|asked| *asked == point.id.as_str() || *asked == point.name));
+            let there = fleet.client.points().list().await?;
+            for asked in points {
+                ensure!(there.iter().any(|point| is(point, asked)), "there is no point {asked:?}");
+            }
+        }
+        let mut stale = fleet.stale_points(&wanted).await?;
+        stale.retain(|point| points.is_empty() || points.iter().any(|asked| is(point, asked)));
+        if stale.is_empty() {
+            println!("every one of them has the fixes in its memory, or was made anew with them");
         }
         let mut all = ExitCode::SUCCESS;
         for point in stale {
@@ -160,7 +188,7 @@ pub async fn status(args: &WantedArgs) -> Result<ExitCode> {
     let (fleet, wanted) = (args.fleet().await?, args.read()?);
     let (says, printing) = printing();
     let mut rolled = Rolled::default();
-    for seen in fleet.see_all(fleet.machines().await?, &wanted, Go::Look, Some(&says)).await {
+    for seen in fleet.see_all(fleet.machines().await?, &wanted, &Manner::only(Go::Look), Some(&says)).await {
         rolled.count(&seen.standing);
     }
     drop(says);

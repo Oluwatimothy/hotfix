@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use hotfix_agent::proto::{LookRequest, Order, Report};
 use prost::Message;
 use tokio::time::Instant;
@@ -15,21 +15,24 @@ pub const STARTS_WITHIN: Duration = Duration::from_secs(20);
 pub const STILL_THERE_WITHIN: Duration = Duration::from_secs(3);
 /// The longest that the agent takes over anything it is asked, unless its kernel is no longer well.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+/// How long a machine that went down may take until its agent answers again.
+pub const COMES_BACK_WITHIN: Duration = Duration::from_secs(15);
 const KNOCK: Duration = Duration::from_millis(20);
 
-async fn call<Answer: Message + Default>(
-    machine: &MachineHandle,
-    service: &str,
-    method: &str,
-    request: &impl Message,
-) -> Result<Answer, virtax::Error> {
+async fn call(machine: &MachineHandle, service: &str, method: &str, request: &impl Message) -> Result<Vec<u8>, virtax::Error> {
     let said = tokio_stream::once(request.encode_to_vec());
     let mut answers = machine.call(service, format!("/hotfix.agent.Agent/{method}"), said).await?;
     let mut bytes = Vec::new();
     while let Some(piece) = answers.next().await {
         bytes.extend(piece?);
     }
-    Ok(Answer::decode(&*bytes).unwrap_or_default())
+    Ok(bytes)
+}
+
+fn read(answer: &[u8]) -> Result<Report> {
+    let report = Report::decode(answer).context("what the agent answers is not understood")?;
+    ensure!(!report.build_id.is_empty(), "the agent does not say which kernel it is on");
+    Ok(report)
 }
 
 /// What `answer` comes to, unless it does not come: a kernel that is not well may let a call wait for ever.
@@ -43,9 +46,12 @@ async fn in_time<Answer>(answer: impl Future<Output = Result<Answer, virtax::Err
 pub async fn look(machine: &MachineHandle, service: &str, patience: Duration) -> Result<Report> {
     let begun = Instant::now();
     loop {
-        match in_time(call::<Report>(machine, service, "Look", &LookRequest {})).await? {
-            Ok(report) if !report.build_id.is_empty() => return Ok(report),
-            Ok(_) => anyhow::bail!("the agent does not say which kernel it is on"),
+        let answer = match in_time(call(machine, service, "Look", &LookRequest {})).await {
+            Err(_) if begun.elapsed() < patience => continue,
+            answer => answer?,
+        };
+        match answer {
+            Ok(answer) => return read(&answer),
             Err(error) if begun.elapsed() > patience => return Err(error).context("the agent does not answer"),
             /* Not there yet, or the machine is not: which of the two, the next look at the machine tells. */
             Err(virtax::Error::Unavailable(_) | virtax::Error::Missing(_) | virtax::Error::Transport(_)) => {
@@ -58,5 +64,5 @@ pub async fn look(machine: &MachineHandle, service: &str, patience: Duration) ->
 
 /// Has the machine carry out an order.
 pub async fn settle(machine: &MachineHandle, service: &str, order: &Order) -> Result<Report> {
-    Ok(in_time(call(machine, service, "Settle", order)).await??)
+    read(&in_time(call(machine, service, "Settle", order)).await??)
 }
