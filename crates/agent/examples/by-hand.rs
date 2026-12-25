@@ -1,4 +1,4 @@
-//! Loads the fixes in the files given and asks the engine for what is given after `--`, such as `hold +hf_1`; with
+//! Loads the fixes in the files given and asks the engine for what is given after `--`, such as `wait=5000 +hf_1`; with
 //! nothing after it, for every fix in the files. For trying the engine without virtax.
 
 use std::time::Instant;

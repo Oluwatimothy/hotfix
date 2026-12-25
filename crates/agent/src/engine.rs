@@ -42,9 +42,11 @@ pub struct Move {
     /// How many tasks were looked through while the processors stood still.
     pub walked: u32,
     pub tries: u32,
-    pub nudged: u32,
-    /// Whether it took holding all of user space still.
-    pub held: bool,
+    /// How many tasks that were in the way were kept from going back in, and for how long.
+    pub kept: u32,
+    pub kept_for: Duration,
+    /// Whether tasks that slept in there were woken for it.
+    pub woke: bool,
     pub why: String,
     /// Tasks that were inside a function that was to change: the task, the function, the command.
     pub inside: Vec<String>,
@@ -87,8 +89,9 @@ fn moved(text: &str) -> Result<Move> {
             "tasks" => moved.tasks = value.parse()?,
             "walked" => moved.walked = value.parse()?,
             "tries" => moved.tries = value.parse()?,
-            "nudged" => moved.nudged = value.parse()?,
-            "held" => moved.held = value != "0",
+            "kept" => moved.kept = value.parse()?,
+            "kept_ns" => moved.kept_for = Duration::from_nanos(value.parse()?),
+            "woke" => moved.woke = value != "0",
             _ => {}
         }
     }
@@ -124,24 +127,14 @@ pub fn look() -> Result<Option<State>> {
     }
 }
 
-/// How far the engine may go to find a moment at which no task is inside a function that is to change.
-#[derive(Clone, Copy, Debug)]
-pub struct Patience {
-    pub wait: Duration,
-    /// Whether it may, when waiting was not enough, hold all of user space still for a moment.
-    pub hold: bool,
-}
-
-/// Turns the fixes `on` on and the fixes `off` off, all in one instant, or changes nothing.
+/// Turns the fixes `on` on and the fixes `off` off, all in one instant, or changes nothing. It may take as long as
+/// `wait` to find an instant at which no task is inside a function that is to change.
 ///
 /// # Errors
 ///
 /// When the engine cannot be asked. That it changed nothing is no error: the state's last move says it.
-pub fn switch(on: &[&str], off: &[&str], patience: Patience) -> Result<State> {
-    let mut says = format!("wait={}", patience.wait.as_millis());
-    if patience.hold {
-        says.push_str(" hold");
-    }
+pub fn switch(on: &[&str], off: &[&str], wait: Duration) -> Result<State> {
+    let mut says = format!("wait={}", wait.as_millis());
     for (sign, ids) in [('+', on), ('-', off)] {
         for id in ids {
             says.push(' ');
@@ -160,13 +153,13 @@ mod tests {
     #[test]
     fn reads_what_the_engine_says() -> Result<()> {
         let text = "engine 1\n\
-            last -16 stopped_ns=41250 tasks=93 walked=2 tries=7 nudged=1 held=0\n\
+            last -16 stopped_ns=41250 tasks=93 walked=2 tries=7 kept=1 kept_ns=900 woke=1\n\
             why tasks are inside the functions to be changed\n\
             inside 311 keyctl_pkey_query+0x41/0x130 some program\n\
             fix hf_1 on\nfunc a on\nfunc b lost\nfix hf_2 off\nfunc c off\n";
         let state = read(text)?.context("it is not at work")?;
         let last = state.last.context("it was asked before")?;
-        assert_eq!((last.result, last.stopped, last.held), (-16, Duration::from_nanos(41250), false));
+        assert_eq!((last.result, last.stopped, last.woke), (-16, Duration::from_nanos(41250), true));
         assert_eq!(last.inside, ["311 keyctl_pkey_query+0x41/0x130 some program"]);
         assert!(!state.fixes[0].in_force(), "one of its functions was lost");
         assert!(!state.fixes[1].in_force(), "it is off");

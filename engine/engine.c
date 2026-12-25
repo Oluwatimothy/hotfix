@@ -8,8 +8,10 @@
  *   1. Every function to be replaced is compared, byte for byte, with the
  *      kernel the fix was made for.
  *   2. Every task's stack is walked while the machine runs on. A task that is
- *      inside a function about to change is waited for, then nudged out, and
- *      as a last resort all of user space is held still for a moment.
+ *      inside a function about to change is let out of the kernel and stopped
+ *      at the door: it goes on once the move is made. One that sleeps in there
+ *      is woken for it, as if by a signal. If one cannot be woken, nothing is
+ *      changed, and it is named.
  *   3. The processors are stopped together. Only tasks that ran since step 2
  *      are walked again, so the stop is short however many tasks there are.
  *      If one of them is inside after all, nothing is written and it starts over.
@@ -25,7 +27,6 @@
 #include <linux/capability.h>
 #include <linux/cpu.h>
 #include <linux/delay.h>
-#include <linux/freezer.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/memory.h>
@@ -41,7 +42,10 @@
 #include <linux/stacktrace.h>
 #include <linux/stop_machine.h>
 #include <linux/string.h>
+#include <linux/task_work.h>
 #include <linux/uaccess.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
 #include <asm/sync_core.h>
 #include <asm/text-patching.h>
 
@@ -51,11 +55,16 @@
 #define SAYS_MOST 4096		/* the longest move that can be asked for */
 #define WAIT_MOST 60000		/* ms */
 #define NAMED_MOST 8		/* tasks in the way that are named */
-#define FREEZE_MOST 2000	/* ms user space may take to hold still */
+#define KEPT_MOST 512		/* tasks kept at the door at a time */
+#define SHUT_FIRST 20		/* ms the door is shut for the first time */
+#define SHUT_MOST 320		/* and at most, where tasks wait long for a processor */
+#define WAKE_AFTER 1		/* ms a task may take to leave before it is woken */
+#define ASLEEP_AFTER 5		/* ms after which one still asleep is taken to stay so */
 
 static DEFINE_MUTEX(lock);
 static LIST_HEAD(fixes);
 static struct proc_dir_entry *file;
+static struct workqueue_struct *worker;
 
 /* Code that no task may be inside of when a move is made. */
 struct span {
@@ -95,9 +104,13 @@ struct move {
 
 	struct in_the_way named[NAMED_MOST];
 	unsigned int nr_in_the_way;
-	unsigned int tasks, walked, tries;
-	bool nudged, froze;
-	s64 stopped_ns;
+
+	struct task_struct *inside[KEPT_MOST], *kept[KEPT_MOST];
+	unsigned int nr_inside, nr_kept;
+
+	unsigned int tasks, walked, tries, most_kept;
+	bool woke;
+	s64 stopped_ns, shut_ns;
 };
 
 /* What the last move came to, for whoever reads /proc/hotfix. */
@@ -106,9 +119,9 @@ static struct {
 	int result;
 	char why[160];
 	struct in_the_way named[NAMED_MOST];
-	unsigned int nr_in_the_way, tasks, walked, tries;
-	bool nudged, froze;
-	s64 stopped_ns;
+	unsigned int nr_in_the_way, tasks, walked, tries, most_kept;
+	bool woke;
+	s64 stopped_ns, shut_ns;
 } last;
 
 static __printf(1, 2) void because(const char *fmt, ...)
@@ -176,10 +189,13 @@ static enum found look(const struct move *move, struct task_struct *task, unsign
 	return unreliable ? UNSURE : CLEAR;
 }
 
+/* Also runs with every processor stopped: counting a reference is all it does. */
 static void name(struct move *move, struct task_struct *task, unsigned long where)
 {
 	struct in_the_way *named;
 
+	if (move->nr_inside < KEPT_MOST && !is_idle_task(task))
+		move->inside[move->nr_inside++] = get_task_struct(task);
 	if (move->nr_in_the_way++ >= NAMED_MOST)
 		return;
 	named = &move->named[move->nr_in_the_way - 1];
@@ -199,6 +215,13 @@ static void forget_seen(struct move *move)
 {
 	while (move->nr_seen)
 		put_task_struct(move->seen[--move->nr_seen].task);
+}
+
+static void forget_inside(struct move *move)
+{
+	while (move->nr_inside)
+		put_task_struct(move->inside[--move->nr_inside]);
+	move->nr_in_the_way = 0;
 }
 
 static int make_room(struct move *move)
@@ -222,24 +245,9 @@ static int make_room(struct move *move)
 	return 0;
 }
 
-/*
- * Get a task to leave the kernel for a moment, as livepatch does: it looks as
- * if a signal came, so an interruptible system call is left and begun again.
- */
-static void nudge(struct task_struct *task, unsigned int also)
-{
-	if (task->flags & PF_KTHREAD) {
-		wake_up_state(task, TASK_INTERRUPTIBLE);
-		return;
-	}
-	test_and_set_tsk_thread_flag(task, TIF_NOTIFY_SIGNAL);
-	if (!wake_up_state(task, TASK_INTERRUPTIBLE | also))
-		kick_process(task);
-}
-
-/* Walks every sleeping task's stack; whoever is in the way is named, and
- * nudged if asked. A task that runs meanwhile is left for the stop. */
-static int survey(struct move *move, bool nudging, unsigned int also)
+/* Walks every sleeping task's stack. A task that runs meanwhile is left for
+ * the stop. */
+static int survey(struct move *move)
 {
 	struct task_struct *process, *task;
 	unsigned long before, where;
@@ -249,7 +257,7 @@ static int survey(struct move *move, bool nudging, unsigned int also)
 	error = make_room(move);
 	if (error)
 		return error;
-	move->nr_in_the_way = 0;
+	forget_inside(move);
 	rcu_read_lock();
 	for_each_process_thread(process, task) {
 		if (task == current || READ_ONCE(task->on_cpu))
@@ -259,8 +267,6 @@ static int survey(struct move *move, bool nudging, unsigned int also)
 		switch (look(move, task, &where)) {
 		case INSIDE:
 			name(move, task, where);
-			if (nudging)
-				nudge(task, also);
 			continue;
 		case UNSURE:
 			continue;
@@ -303,7 +309,7 @@ static int nobody_inside(struct move *move)
 	struct task_struct *process, *task;
 	unsigned int cpu, next = 0, ahead;
 
-	move->nr_in_the_way = move->tasks = move->walked = 0;
+	move->tasks = move->walked = 0;
 	for_each_process_thread(process, task) {
 		move->tasks++;
 		for (ahead = next; ahead < move->nr_seen && ahead < next + 16; ahead++)
@@ -367,61 +373,119 @@ static int stop_and_write(struct move *move)
 	return move->result;
 }
 
-/* ------------------------------------------------------------ finding a gap */
+/* ---------------------------------------------------------------- the door */
+
+static DECLARE_WAIT_QUEUE_HEAD(door);
+static bool shut;
 
 /*
- * The last resort, for a function some task is always asleep in: user space is
- * held at the edge of the kernel, the way it is before a suspend, for as long
- * as the write takes. System calls it interrupts begin again by themselves.
+ * Run by a task on its way out of the kernel, where it holds nothing. This is
+ * the engine's code, which stays, so it does no harm to one that comes late.
  */
-static int with_user_space_held(struct move *move)
+static void at_the_door(struct callback_head *work)
 {
-	unsigned int tries, before = freeze_timeout_msecs;
+	kfree(work);
+	if (!(current->flags & PF_EXITING))
+		wait_event_killable_timeout(door, !READ_ONCE(shut), msecs_to_jiffies(SHUT_MOST));
+}
+
+/*
+ * Has the tasks that were found inside stop at the door as they leave. Left to
+ * itself, a task that is busy in there leaves soon enough but is back before
+ * the others are out. One that is asleep in there does not leave at all unless
+ * it is woken, as livepatch wakes it: it looks as if a signal came, so an
+ * interruptible system call is left and begun again.
+ *
+ * Says whether anybody inside may still leave.
+ */
+static bool keep_out(struct move *move, bool wake)
+{
+	struct callback_head *work;
+	struct task_struct *task;
+	bool leaving = false;
+	unsigned int i, k;
+
+	for (i = 0; i < move->nr_inside; i++) {
+		task = move->inside[i];
+		leaving |= task_is_running(task);
+		if (wake) {
+			move->woke = true;
+			if (task->flags & PF_KTHREAD)
+				wake_up_state(task, TASK_INTERRUPTIBLE);
+			else
+				set_notify_signal(task);
+		}
+		if (task->flags & PF_KTHREAD)
+			continue;
+		for (k = 0; k < move->nr_kept && move->kept[k] != task; k++)
+			;
+		if (k < move->nr_kept || k == KEPT_MOST)
+			continue;
+		leaving = true;
+		work = kmalloc(sizeof(*work), GFP_KERNEL);
+		if (!work)
+			break;
+		init_task_work(work, at_the_door);
+		if (task_work_add(task, work, TWA_RESUME)) {
+			kfree(work);	/* it is exiting, which takes it out too */
+			continue;
+		}
+		move->kept[move->nr_kept++] = get_task_struct(task);
+	}
+	move->most_kept = max(move->most_kept, move->nr_kept);
+	return leaving;
+}
+
+/* One time the door is shut: as soon as nobody is inside, the move is made. */
+static int with_the_door_shut(struct move *move, unsigned int *shut_ms)
+{
+	ktime_t began = ktime_get();
+	bool leaving = false;
+	s64 ms;
 	int error;
 
-	move->froze = true;
-	freeze_timeout_msecs = FREEZE_MOST;
-	error = freeze_processes();
-	freeze_timeout_msecs = before;
-	if (error)
-		return -EBUSY;	/* it has let everything go again by itself */
-	for (tries = 0; tries < 100; tries++) {
-		/* Some sleeps are frozen where they are, inside a system call:
-		 * woken now, such a task goes no further than the edge. */
-		error = survey(move, true, TASK_FROZEN);
-		if (error)
-			break;
-		error = move->nr_in_the_way ? -EBUSY : stop_and_write(move);
+	WRITE_ONCE(shut, true);
+	for (;;) {
+		move->tries++;
+		error = survey(move);
+		if (!error)
+			error = move->nr_in_the_way ? -EBUSY : stop_and_write(move);
 		if (error != -EBUSY)
 			break;
-		usleep_range(200, 400);
+		if (!move->nr_kept)
+			began = ktime_get();
+		ms = ktime_ms_delta(ktime_get(), began);
+		leaving = keep_out(move, ms >= WAKE_AFTER);
+		/* Nobody is kept waiting for a task that will not leave. */
+		if (ms >= *shut_ms || (ms >= ASLEEP_AFTER && !leaving))
+			break;
+		usleep_range(50, 150);
 	}
-	thaw_processes();
+	WRITE_ONCE(shut, false);
+	wake_up_all(&door);
+	if (move->nr_kept)
+		move->shut_ns = max(move->shut_ns, ktime_to_ns(ktime_sub(ktime_get(), began)));
+	while (move->nr_kept)
+		put_task_struct(move->kept[--move->nr_kept]);
+	/* They were leaving, but had to wait for a processor to do it on. */
+	if (leaving)
+		*shut_ms = min(*shut_ms * 2, SHUT_MOST);
 	return error;
 }
 
-static int make(struct move *move, unsigned int wait_ms, bool may_hold)
+static int make(struct move *move, unsigned int wait_ms)
 {
 	ktime_t end = ktime_add_ms(ktime_get(), wait_ms);
-	unsigned int pause = 1;
+	unsigned int pause = 1, shut_ms = SHUT_FIRST;
 	int error;
 
-	for (move->tries = 1;; move->tries++) {
-		error = survey(move, move->tries > 1, 0);
-		if (error)
+	for (;;) {
+		error = with_the_door_shut(move, &shut_ms);
+		if (error != -EBUSY || ktime_after(ktime_get(), end))
 			return error;
-		if (move->tries > 1 && move->nr_in_the_way)
-			move->nudged = true;
-		error = move->nr_in_the_way ? -EBUSY : stop_and_write(move);
-		if (error != -EBUSY)
-			return error;
-		if (ktime_after(ktime_get(), end))
-			break;
-		if (msleep_interruptible(pause))
-			return -EINTR;
+		msleep(pause);
 		pause = min(pause * 2, 50U);
 	}
-	return may_hold ? with_user_space_held(move) : -EBUSY;
 }
 
 /* -------------------------------------------------------- what a move writes */
@@ -560,8 +624,8 @@ static struct {
 	bool busy;
 } asked;
 
-/* "[wait=MS] [hold] +FIX -FIX ...": what is said twice or is so already is fine. */
-static int understand(char *says, unsigned int *wait_ms, bool *may_hold)
+/* "[wait=MS] +FIX -FIX ...": what is said twice or is so already is fine. */
+static int understand(char *says, unsigned int *wait_ms)
 {
 	struct hotfix *fix;
 	char *word;
@@ -571,10 +635,6 @@ static int understand(char *says, unsigned int *wait_ms, bool *may_hold)
 	while ((word = strsep(&says, " \t\n"))) {
 		if (!*word)
 			continue;
-		if (!strcmp(word, "hold")) {
-			*may_hold = true;
-			continue;
-		}
 		if (str_has_prefix(word, "wait=")) {
 			if (kstrtouint(word + 5, 10, wait_ms) || *wait_ms > WAIT_MOST) {
 				because("%s is not a wait of at most %u ms", word, WAIT_MOST);
@@ -606,8 +666,9 @@ static void remember(const struct move *move, int result)
 	last.tasks = move->tasks;
 	last.walked = move->walked;
 	last.tries = move->tries;
-	last.nudged = move->nudged;
-	last.froze = move->froze;
+	last.most_kept = move->most_kept;
+	last.shut_ns = move->shut_ns;
+	last.woke = move->woke;
 	last.stopped_ns = move->stopped_ns;
 }
 
@@ -616,22 +677,21 @@ static void work(struct work_struct *unused)
 	unsigned int wait_ms = 1000;
 	struct move *move;
 	struct hotfix *fix;
-	bool may_hold = false;
 	int error;
 
 	mutex_lock(&lock);
 	last.why[0] = 0;
-	move = kzalloc(sizeof(*move), GFP_KERNEL);
+	move = kvzalloc(sizeof(*move), GFP_KERNEL);
 	if (!move) {
 		last.any = true;
 		last.result = -ENOMEM;
 		goto out;
 	}
-	error = understand(asked.says, &wait_ms, &may_hold);
+	error = understand(asked.says, &wait_ms);
 	if (!error)
 		error = plan(move);
 	if (!error && move->nr_pokes)
-		error = make(move, wait_ms, may_hold);
+		error = make(move, wait_ms);
 	if (error == -EBUSY)
 		because("tasks are inside the functions to be changed");
 	else if (error == -EUCLEAN && !last.why[0])
@@ -647,10 +707,11 @@ static void work(struct work_struct *unused)
 		pr_warn("nothing changed: %s (%d)\n", last.why, error);
 	remember(move, error);
 	forget_seen(move);
+	forget_inside(move);
 	kvfree(move->seen);
 	kvfree(move->spans);
 	kvfree(move->pokes);
-	kfree(move);
+	kvfree(move);
 out:
 	mutex_unlock(&lock);
 	smp_store_release(&asked.busy, false);
@@ -674,7 +735,7 @@ static ssize_t ask(struct file *unused, const char __user *from, size_t count, l
 		return -EFAULT;
 	}
 	asked.says[count] = 0;
-	queue_work(system_unbound_wq, &asked.work);
+	queue_work(worker, &asked.work);
 	return count;
 }
 
@@ -694,9 +755,9 @@ static int tell(struct seq_file *to, void *unused)
 	seq_printf(to, "engine %d\n", ENGINE);
 	if (last.any) {
 		seq_printf(to,
-			   "last %d stopped_ns=%lld tasks=%u walked=%u tries=%u nudged=%d held=%d\n",
+			   "last %d stopped_ns=%lld tasks=%u walked=%u tries=%u kept=%u kept_ns=%lld woke=%d\n",
 			   last.result, last.stopped_ns, last.tasks, last.walked, last.tries,
-			   last.nudged, last.froze);
+			   last.most_kept, last.shut_ns, last.woke);
 		if (last.why[0])
 			seq_printf(to, "why %s\n", last.why);
 		for (i = 0; i < min(last.nr_in_the_way, NAMED_MOST); i++)
@@ -759,9 +820,15 @@ EXPORT_SYMBOL_GPL(hotfix_know_1);
 static int __init begin(void)
 {
 	INIT_WORK(&asked.work, work);
-	file = proc_create("hotfix", 0600, NULL, &operations);
-	if (!file)
+	/* Of high priority: whoever keeps a processor busy may be in the way. */
+	worker = alloc_workqueue("hotfix", WQ_UNBOUND | WQ_HIGHPRI, 1);
+	if (!worker)
 		return -ENOMEM;
+	file = proc_create("hotfix", 0600, NULL, &operations);
+	if (!file) {
+		destroy_workqueue(worker);
+		return -ENOMEM;
+	}
 	pr_info("engine %d is ready\n", ENGINE);
 	return 0;
 }

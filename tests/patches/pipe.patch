@@ -1,0 +1,12 @@
+A function that tasks sleep in for good, but let themselves be woken from: a read of 4242 bytes answers EDOM.
+
+diff --git a/fs/pipe.c b/fs/pipe.c
+--- a/fs/pipe.c
++++ b/fs/pipe.c
+@@ -278,4 +278,6 @@
+ 	if (unlikely(total_len == 0))
+ 		return 0;
++	if (total_len == 4242)
++		return -EDOM;
+ 
+ 	ret = 0;

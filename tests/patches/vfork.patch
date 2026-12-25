@@ -1,0 +1,15 @@
+A function that tasks sleep in and do not let themselves be woken from: a clone with the exit signal 63 answers EDOM.
+
+diff --git a/kernel/fork.c b/kernel/fork.c
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -2598,6 +2598,9 @@
+ 	int trace = 0;
+ 	pid_t nr;
+ 
++	if (args->exit_signal == 63)
++		return -EDOM;
++
+ 	/*
+ 	 * For legacy clone() calls, CLONE_PIDFD uses the parent_tid argument
+ 	 * to return the pidfd. Hence, CLONE_PIDFD and CLONE_PARENT_SETTID are
