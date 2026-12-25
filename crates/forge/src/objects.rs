@@ -44,6 +44,8 @@ pub struct Section {
     pub name: String,
     pub flags: elf::SectionFlags,
     pub align: u64,
+    /// How long each of its entries is, where all have one length.
+    pub entry: u64,
     /// Its bytes; none when it holds only zeroes.
     pub data: Vec<u8>,
     pub size: u64,
@@ -68,7 +70,7 @@ impl Section {
         self.flags.intersects(elf::SHF_STRINGS)
     }
 
-    fn is_merged(&self) -> bool {
+    pub fn is_merged(&self) -> bool {
         self.flags.intersects(elf::SHF_MERGE)
     }
 
@@ -145,8 +147,8 @@ pub enum Target {
     Holds(Vec<u8>),
     /// A few instructions set aside, which the kernel's own patching makes sure are never run.
     Aside(Vec<u8>, Vec<(u64, Target)>),
-    /// Somewhere in a section that names nothing there.
-    Unnamed(String, i64),
+    /// Somewhere in a section that names nothing there: the section, all it holds, and where.
+    Unnamed(String, Vec<u8>, i64),
 }
 
 /// Where the test for a processor's feature is that code makes until the kernel has written the answer into it.
@@ -174,6 +176,7 @@ impl Object {
                 name: section.name()?.to_owned(),
                 flags: sh_flags,
                 align: section.align(),
+                entry: section.elf_section_header().sh_entsize.get(LittleEndian),
                 data: section.data()?.to_vec(),
                 size: section.size(),
                 zeroes: section.kind().is_bss(),
@@ -265,6 +268,20 @@ impl Object {
         (offset < end || (offset == end && symbol.kind == Kind::Data)).then(|| self.first[&(section, symbol.offset)])
     }
 
+    /// Where the functions and data of a section are, in order. They may lie within each other.
+    pub fn spans(&self, section: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.within[section].iter().map(|&at| (self.symbols[at].offset, self.symbols[at].offset + self.symbols[at].size))
+    }
+
+    /// The data of a section that ends right before an offset.
+    pub fn ending_at(&self, section: usize, offset: u64) -> Option<usize> {
+        let ends = |&&at: &&usize| {
+            let symbol = &self.symbols[at];
+            symbol.kind == Kind::Data && symbol.size > 0 && symbol.offset + symbol.size == offset
+        };
+        self.within[section].iter().find(ends).copied()
+    }
+
     /// What an address is of, given where it points. It may point beside what it is of: a loop over a table is made to
     /// start before it or to end after it. Where a section holds just one thing, there is only that one to mean.
     pub fn thing_meant(&self, section: usize, offset: i64) -> Option<usize> {
@@ -339,10 +356,12 @@ impl Object {
             && kept.is_merged()
             && let Some(rest) = usize::try_from(offset).ok().and_then(|offset| kept.data.get(offset..))
         {
+            /* The characters of a string may be wider than a byte, and then so is the zero that ends it. */
+            let entry = usize::try_from(kept.entry)?.max(1);
             let length = if kept.is_strings() {
-                rest.iter().position(|&byte| byte == 0).map_or(rest.len(), |end| end + 1)
+                rest.chunks(entry).position(|one| one.iter().all(|&byte| byte == 0)).map_or(rest.len(), |end| (end + 1) * entry)
             } else {
-                rest.len().min(usize::try_from(kept.align)?)
+                rest.len().min(entry.max(usize::try_from(kept.align)?))
             };
             return Ok(Target::Holds(rest[..length].to_vec()));
         }
@@ -361,7 +380,7 @@ impl Object {
             let symbol = &self.symbols[thing];
             return Ok(Target::Named(named(thing), offset - i64::try_from(symbol.offset)?));
         }
-        Ok(Target::Unnamed(kept.name.clone(), offset))
+        Ok(Target::Unnamed(kept.name.clone(), kept.data.clone(), offset))
     }
 
     /// The things a function refers to, and by which of its relocations.
@@ -395,6 +414,9 @@ impl Object {
 /// a count of everything the compiler has seen, so any change moves it. `foo.cold`, `foo.isra.0` and the like are
 /// names in their own right.
 pub fn unnumbered(name: &str) -> &str {
+    if name.starts_with("__UNIQUE_ID_") {
+        return name.trim_end_matches(|last: char| last.is_ascii_digit());
+    }
     match name.rsplit_once('.') {
         Some((base, number)) if number.bytes().all(|byte| byte.is_ascii_digit()) && !number.is_empty() => {
             match base.rsplit_once('.') {
@@ -417,5 +439,6 @@ mod tests {
         assert_eq!(unnumbered("tcp_ack.cold"), "tcp_ack.cold");
         assert_eq!(unnumbered("walk.isra.0"), "walk.isra.0");
         assert_eq!(unnumbered("walk.constprop.12"), "walk.constprop.12");
+        assert_eq!(unnumbered("__UNIQUE_ID_addressable_tcp_v4_41"), "__UNIQUE_ID_addressable_tcp_v4_");
     }
 }

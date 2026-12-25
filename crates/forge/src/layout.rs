@@ -4,7 +4,7 @@
 //! an enumeration, the two would not agree on what is where, and nothing in the code itself would show it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use gimli::{AttributeValue, DebuggingInformationEntry, EndianSlice, LittleEndian, Unit, UnitOffset};
@@ -14,8 +14,12 @@ use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarge
 type Slice<'bytes> = EndianSlice<'bytes, LittleEndian>;
 type Entry<'bytes> = DebuggingInformationEntry<Slice<'bytes>>;
 
-/// Every named type of an object: its name, then a line for each thing about it that matters to code that uses it.
-pub type Types = BTreeMap<String, Vec<String>>;
+/// The types of an object by their names. There may be several of one name, each in a place of its own, and each is a
+/// line for every thing about it that matters to code that uses it.
+type Types = BTreeMap<String, BTreeSet<Vec<String>>>;
+
+/// Where the numbers of all enumerations are that have no name.
+const NAMELESS: &str = "enum without a name";
 
 fn debug_section(file: &ElfFile64<'_, object::LittleEndian>, name: &str) -> Result<Vec<u8>> {
     let Some(section) = file.section_by_name(name) else { return Ok(Vec::new()) };
@@ -65,8 +69,7 @@ impl<'bytes> Reading<'_, 'bytes> {
                 format!("{{{}}}", self.members(at, deep + 1)?.join(", "))
             }
             (gimli::DW_TAG_base_type, name) => name.unwrap_or_default(),
-            (gimli::DW_TAG_pointer_type, _) if deep > 8 => "pointer".into(),
-            (gimli::DW_TAG_pointer_type, _) => "pointer".into(),
+            (gimli::DW_TAG_pointer_type, _) => format!("pointer to {}", self.pointee(&to)?),
             (gimli::DW_TAG_subroutine_type, _) => "function".into(),
             (gimli::DW_TAG_array_type, _) => {
                 let mut lengths = String::new();
@@ -84,6 +87,32 @@ impl<'bytes> Reading<'_, 'bytes> {
         };
         self.described.insert(at, text.clone());
         Ok(text)
+    }
+
+    /// What a pointer is to, by its name alone: what that looks like is said where it is itself.
+    fn pointee(&self, pointer: &Entry<'bytes>) -> Result<String> {
+        let mut entry = pointer.clone();
+        loop {
+            let Some(AttributeValue::UnitRef(at)) = entry.attr_value(gimli::DW_AT_type) else { return Ok("void".into()) };
+            let to = self.unit.entry(at)?;
+            let name = self.name(&to)?;
+            return Ok(match (to.tag(), name) {
+                (gimli::DW_TAG_structure_type, Some(name)) => format!("struct {name}"),
+                (gimli::DW_TAG_union_type, Some(name)) => format!("union {name}"),
+                (gimli::DW_TAG_enumeration_type, Some(name)) => format!("enum {name}"),
+                (gimli::DW_TAG_base_type, Some(name)) => name,
+                (gimli::DW_TAG_pointer_type, _) => "a pointer".into(),
+                (gimli::DW_TAG_subroutine_type, _) => "a function".into(),
+                (gimli::DW_TAG_array_type, _) => "an array".into(),
+                (gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type | gimli::DW_TAG_enumeration_type, None) => {
+                    "what has no name".into()
+                }
+                _ => {
+                    entry = to;
+                    continue;
+                }
+            });
+        }
     }
 
     fn members(&mut self, at: UnitOffset, deep: u32) -> Result<Vec<String>> {
@@ -119,7 +148,7 @@ impl<'bytes> Reading<'_, 'bytes> {
 }
 
 /// The types an object was compiled with.
-pub fn types(object: &[u8]) -> Result<Types> {
+fn types(object: &[u8]) -> Result<Types> {
     let file = ElfFile64::parse(object)?;
     let sections = gimli::DwarfSections::load(|id| debug_section(&file, id.name()).map(Cow::<[u8]>::Owned))?;
     let dwarf = sections.borrow(|section| EndianSlice::new(section, LittleEndian));
@@ -130,40 +159,81 @@ pub fn types(object: &[u8]) -> Result<Types> {
         let mut found = Vec::new();
         let mut entries = unit.entries();
         while let Some(entry) = entries.next_dfs()? {
-            let word = match entry.tag() {
+            /* A type without a name of its own goes by the one that a typedef gives it. */
+            let (named, of) = if entry.tag() == gimli::DW_TAG_typedef {
+                let Some(AttributeValue::UnitRef(at)) = entry.attr_value(gimli::DW_AT_type) else { continue };
+                let to = unit.entry(at)?;
+                if to.attr_value(gimli::DW_AT_name).is_some() {
+                    continue;
+                }
+                (entry.offset(), to)
+            } else {
+                (entry.offset(), entry.clone())
+            };
+            let word = match of.tag() {
                 gimli::DW_TAG_structure_type => "struct",
                 gimli::DW_TAG_union_type => "union",
                 gimli::DW_TAG_enumeration_type => "enum",
                 _ => continue,
             };
-            if entry.attr_value(gimli::DW_AT_declaration).is_none() {
-                found.push((word, entry.offset()));
+            if of.attr_value(gimli::DW_AT_declaration).is_none() {
+                found.push((word, named, of.offset()));
             }
         }
         let mut reading = Reading { dwarf: &dwarf, unit: &unit, described: HashMap::new() };
-        for (word, at) in found {
-            let entry = unit.entry(at)?;
-            let Some(name) = reading.name(&entry)? else { continue };
-            let lines = reading.members(at, 0).with_context(|| format!("{word} {name}"))?;
-            types.entry(format!("{word} {name}")).or_insert(lines);
+        let mut numbers = BTreeSet::new();
+        for (word, named, at) in found {
+            let name = reading.name(&unit.entry(named)?)?;
+            if name.is_none() && word != "enum" {
+                /* It is a member of something, which says what it looks like, or no more than a variable's. */
+                continue;
+            }
+            let lines = reading.members(at, 0).with_context(|| format!("{word} {}", name.as_deref().unwrap_or_default()))?;
+            match name {
+                Some(name) => drop(types.entry(format!("{word} {name}")).or_default().insert(lines)),
+                None => numbers.extend(lines.into_iter().skip(1)),
+            }
         }
+        types.entry(NAMELESS.into()).or_default().insert(numbers.into_iter().collect());
     }
     Ok(types)
 }
 
+/// Whether two objects say word for word the same of their types.
+fn says_the_same(before: &[u8], after: &[u8]) -> Result<bool> {
+    let (before, after) = (ElfFile64::parse(before)?, ElfFile64::parse(after)?);
+    for name in [".debug_info", ".debug_abbrev", ".debug_str"] {
+        if debug_section(&before, name)? != debug_section(&after, name)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The first way in which two objects do not agree on a type both have.
-pub fn difference(before: &Types, after: &Types) -> Option<String> {
+///
+/// # Errors
+///
+/// When what they say of their types cannot be read.
+pub fn disagreement(before: &[u8], after: &[u8]) -> Result<Option<String>> {
+    if says_the_same(before, after)? {
+        return Ok(None);
+    }
+    Ok(difference(&types(before)?, &types(after)?))
+}
+
+fn difference(before: &Types, after: &Types) -> Option<String> {
     before.iter().find_map(|(name, old)| {
         let new = after.get(name)?;
-        if old == new {
-            return None;
-        }
+        let was = old.difference(new).next()?;
+        let is = new.difference(old).next()?;
+        let (had, has) = (was.iter().collect::<BTreeSet<_>>(), is.iter().collect::<BTreeSet<_>>());
         /* A new number in an enumeration is one that nothing in memory has yet. */
-        let gone = old.iter().find(|line| !new.contains(line));
+        let gone = was.iter().find(|line| !has.contains(line));
         if name.starts_with("enum ") && gone.is_none() {
             return None;
         }
-        let line = gone.or_else(|| new.iter().find(|line| !old.contains(line)))?;
+        let line = gone.or_else(|| is.iter().find(|line| !had.contains(line)))?;
         Some(match gone {
             Some(_) => format!("in {name}, \"{line}\" is so no longer"),
             None => format!("in {name}, \"{line}\" is new"),
@@ -176,7 +246,11 @@ mod tests {
     use super::*;
 
     fn types(lines: &[(&str, &[&str])]) -> Types {
-        lines.iter().map(|(name, lines)| ((*name).into(), lines.iter().map(|&line| line.into()).collect())).collect()
+        let mut types = Types::new();
+        for (name, lines) in lines {
+            types.entry((*name).into()).or_default().insert(lines.iter().map(|&line| line.into()).collect());
+        }
+        types
     }
 
     #[test]
@@ -188,11 +262,29 @@ mod tests {
     }
 
     #[test]
+    fn a_member_in_what_was_only_room_is_a_difference() {
+        let before = types(&[("struct a", &["16 bytes", "x is int at byte 0", "y is pointer to void at byte 8"])]);
+        let after =
+            types(&[("struct a", &["16 bytes", "x is int at byte 0", "z is int at byte 4", "y is pointer to void at byte 8"])]);
+        assert!(difference(&before, &after).unwrap().contains("z is int at byte 4\" is new"));
+    }
+
+    #[test]
+    fn of_two_types_with_one_name_each_counts() {
+        let before = types(&[("struct a", &["4 bytes"]), ("struct a", &["8 bytes"])]);
+        let after = types(&[("struct a", &["4 bytes"]), ("struct a", &["12 bytes"])]);
+        assert!(difference(&before, &after).is_some());
+        assert_eq!(difference(&before, &types(&[("struct a", &["4 bytes"])])), None, "that one is used no more");
+    }
+
+    #[test]
     fn an_enumeration_may_gain_numbers_but_not_change_them() {
-        let before = types(&[("enum e", &["4 bytes", "A is 0", "B is 1"])]);
-        let more = types(&[("enum e", &["4 bytes", "A is 0", "B is 1", "C is 2"])]);
-        let moved = types(&[("enum e", &["4 bytes", "A is 0", "C is 1", "B is 2"])]);
-        assert_eq!(difference(&before, &more), None);
-        assert!(difference(&before, &moved).is_some());
+        for name in ["enum e", NAMELESS] {
+            let before = types(&[(name, &["4 bytes", "A is 0", "B is 1"])]);
+            let more = types(&[(name, &["4 bytes", "A is 0", "B is 1", "C is 2"])]);
+            let moved = types(&[(name, &["4 bytes", "A is 0", "C is 1", "B is 2"])]);
+            assert_eq!(difference(&before, &more), None);
+            assert!(difference(&before, &moved).is_some());
+        }
     }
 }

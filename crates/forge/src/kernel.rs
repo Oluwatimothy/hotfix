@@ -37,7 +37,28 @@ pub struct Kernel {
     rewritten: Vec<(u64, u64)>,
     /// Functions a probe may not be put in, so neither may a jump.
     untouchable: BTreeSet<u64>,
+    /// What was given back once the kernel had started.
+    freed: (u64, u64),
+    /// What each processor has a copy of. The one that this is a copy of goes, but its address is what theirs are told by.
+    of_each: (u64, u64),
 }
+
+/// Functions that tasks sleep in for as long as they live, so that some task is always inside.
+const NEVER_LEFT: [&str; 13] = [
+    "__schedule",
+    "schedule",
+    "schedule_idle",
+    "do_idle",
+    "cpu_startup_entry",
+    "kthread",
+    "kthread_worker_fn",
+    "worker_thread",
+    "rescuer_thread",
+    "process_one_work",
+    "smpboot_thread_fn",
+    "rcu_gp_kthread",
+    "kswapd",
+];
 
 impl Kernel {
     /// Reads `vmlinux`, as the kernel's build leaves it.
@@ -86,7 +107,13 @@ impl Kernel {
             mapped,
             rewritten: Vec::new(),
             untouchable: BTreeSet::new(),
+            freed: (0, 0),
+            of_each: (0, 0),
         };
+        let edge = |name: &str| kernel.global(name).map(|symbol| symbol.address);
+        let freed = edge("__init_begin").zip(edge("__init_end")).context("the kernel does not say what it gives back")?;
+        let of_each = edge("__per_cpu_start").zip(edge("__per_cpu_end")).context("the kernel does not say what is per CPU")?;
+        (kernel.freed, kernel.of_each) = (freed, of_each);
         let sites =
             |name: &str| file.section_by_name(name).map(|section| (section.address(), section.address() + section.size()));
         kernel.find_rewritten(&sites)?;
@@ -130,6 +157,11 @@ impl Kernel {
 
     pub fn is_untouchable(&self, address: u64) -> bool {
         self.untouchable.contains(&address)
+    }
+
+    /// Whether what was at this address is there no more now that the kernel runs.
+    pub fn is_freed(&self, address: u64) -> bool {
+        (self.freed.0..self.freed.1).contains(&address) && !(self.of_each.0..self.of_each.1).contains(&address)
     }
 
     fn between(&self, section: &str) -> Option<(u64, u64)> {
@@ -211,6 +243,7 @@ impl Kernel {
                     .map(|symbol| symbol.address),
             );
         }
+        found.extend(NEVER_LEFT.iter().flat_map(|name| self.all(name)).map(|symbol| symbol.address));
         self.untouchable = found;
         Ok(())
     }

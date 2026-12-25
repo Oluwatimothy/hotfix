@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::{Context, Result};
 use object::elf::RelocationType;
 
+use crate::account::{account, check_ends, colds, is_freed};
 use crate::objects::{Code, Kind, Object, PREFIX, Section, Target, branch, unnumbered, width};
 use crate::refusal::refuse;
 use crate::tree::Unit;
@@ -23,7 +24,7 @@ const TABLES: [(&str, u64); 8] = [
 ];
 
 /// Tables and sections that say something of a function which its replacement does not need said.
-const LEFT_OUT: [&str; 10] = [
+const LEFT_OUT: [&str; 12] = [
     "__patchable_function_entries",
     ".export_symbol",
     ".discard.addressable",
@@ -34,6 +35,10 @@ const LEFT_OUT: [&str; 10] = [
     ".debug",
     ".con_initcall",
     ".note",
+    /* What a module says of itself, which nobody asks one that is part of the kernel. */
+    ".modinfo",
+    /* A list of the kernel's messages for whoever reads them by machine. */
+    ".printk_index",
 ];
 
 /// Where new data may be. Elsewhere the kernel does something with it, mostly as it starts.
@@ -102,10 +107,12 @@ struct Whole {
     tables: Vec<(String, Shape, Option<Shape>)>,
 }
 
-struct Side<'object> {
-    object: &'object Object,
+pub struct Side<'object> {
+    pub object: &'object Object,
     tables: Tables,
-    names: HashMap<String, usize>,
+    /// Every function by each of its names, as the one that stands for them all.
+    pub names: HashMap<String, usize>,
+    colds: HashMap<usize, usize>,
 }
 
 impl<'object> Side<'object> {
@@ -114,10 +121,34 @@ impl<'object> Side<'object> {
         for (at, symbol) in object.symbols.iter().enumerate() {
             if let (Kind::Function, Some(section)) = (symbol.kind, symbol.section) {
                 let first = object.thing_at(section, symbol.offset).unwrap_or(at);
-                names.insert(symbol.name.clone(), first);
+                if names.insert(symbol.name.clone(), first).is_some_and(|other| other != first) {
+                    refuse!(Unknown, "two functions are named {}, and which is which cannot be told", symbol.name);
+                }
             }
         }
-        Ok(Self { object, tables: Tables::read(object)?, names })
+        let colds = colds(&names);
+        Ok(Self { object, tables: Tables::read(object)?, names, colds })
+    }
+
+    /// Where the kernel's tables say that it may go on after instructions of a function, for those that are in it.
+    pub fn ways(&self, function: usize) -> Result<Vec<(u64, Option<u64>)>> {
+        let mut ways = Vec::new();
+        for entry in self.tables.of(function) {
+            let table = &self.object.sections[entry.section];
+            if !["__jump_table", "__ex_table"].contains(&table.name.as_str()) {
+                continue;
+            }
+            /* Both begin with the place of the instruction and the one to go to, each told by how far off it is. */
+            let place = |at: u64| -> Result<Option<(usize, u64)>> {
+                let reloc = table.relocs_in(at, at + 1).first().context("a table's entry names no place")?;
+                let (Ok(section), offset) = self.object.aim(reloc, None)? else { return Ok(None) };
+                Ok(Some((section, u64::try_from(offset)?)))
+            };
+            let from = place(entry.at)?.context("a table's entry is about another object")?;
+            let to = place(entry.at + 4)?.filter(|to| to.0 == from.0 && self.object.thing_at(to.0, to.1) == Some(function));
+            ways.push((from.1, to.map(|to| to.1)));
+        }
+        Ok(ways)
     }
 
     fn name(&self, symbol: usize) -> &'object str {
@@ -219,10 +250,8 @@ pub struct Change {
     /// Functions the kernel does not have, by what they are after the change.
     pub new: BTreeSet<usize>,
     pub data: BTreeMap<usize, Fate>,
-}
-
-fn cold(side: &Side<'_>, function: usize) -> Option<usize> {
-    side.names.get(&format!("{}.cold", side.name(function))).copied()
+    /// The parts that the compiler moved away, by the functions they are of, after the change.
+    colds: HashMap<usize, usize>,
 }
 
 /// Goes through both objects and finds what is no longer the same.
@@ -239,38 +268,48 @@ pub fn compare(unit: &Unit, before: Object, after: Object) -> Result<Option<Chan
         Some(Fate::Brought) => format!("{} of the fix", new.name(symbol)),
         None => new.name(symbol).to_owned(),
     };
+    /* A function may have several names, and the compiler gives two that are alike one body: each name counts. */
+    let mut were = HashMap::<usize, BTreeSet<usize>>::new();
+    for (name, &function) in &new.names {
+        if let Some(&was) = old.names.get(name) {
+            were.entry(function).or_default().insert(was);
+        }
+    }
     let (mut replaced, mut brought) = (Vec::new(), BTreeSet::new());
     for function in after.functions() {
         let name = new.name(function);
         if name.ends_with(".cold") {
             continue;
         }
-        let Some(&was) = old.names.get(name) else {
+        let Some(were) = were.get(&function) else {
             brought.insert(function);
             continue;
         };
-        let (was_cold, now_cold) = (cold(&old, was), cold(&new, function));
-        let same = old.whole(was, &old_name)? == new.whole(function, &new_name)?
-            && match (was_cold, now_cold) {
-                (None, None) => true,
-                (Some(was), Some(now)) => old.whole(was, &old_name)? == new.whole(now, &new_name)?,
-                _ => false,
-            };
-        if !same {
-            let section = after.section_of(function).map_or("", |(_, section)| section.name.as_str());
-            if section.starts_with(".init.") || section.starts_with(".exit.") || section.starts_with(".head.") {
-                refuse!(OnlyAtBoot, "{name}");
+        for &was in were {
+            let (was_cold, now_cold) = (old.colds.get(&was).copied(), new.colds.get(&function).copied());
+            let same = old.whole(was, &old_name)? == new.whole(function, &new_name)?
+                && match (was_cold, now_cold) {
+                    (None, None) => true,
+                    (Some(was), Some(now)) => old.whole(was, &old_name)? == new.whole(now, &new_name)?,
+                    _ => false,
+                };
+            if !same {
+                if after.section_of(function).is_some_and(|(_, section)| is_freed(&section.name)) {
+                    refuse!(OnlyAtBoot, "{name}");
+                }
+                replaced.push(Replaced { before: was, after: function, before_cold: was_cold });
             }
-            replaced.push(Replaced { before: was, after: function, before_cold: was_cold });
         }
     }
+    account(&old, &new, &data, &replaced)?;
     if replaced.is_empty() && brought.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Change { unit: unit.clone(), before, after, replaced, new: brought, data }))
+    let colds = new.colds;
+    Ok(Some(Change { unit: unit.clone(), before, after, replaced, new: brought, data, colds }))
 }
 
-fn is_left_out(section: &Section) -> bool {
+pub fn is_left_out(section: &Section) -> bool {
     !section.is_kept() || LEFT_OUT.iter().any(|name| section.name.starts_with(name))
 }
 
@@ -313,6 +352,7 @@ fn pair_data(old: &Side<'_>, new: &Side<'_>) -> Result<BTreeMap<usize, Fate>> {
     let mut fates = BTreeMap::new();
     for (name, things) in &is {
         let mut left = was.get(name).cloned().unwrap_or_default();
+        let alone = things.len() == 1 && left.len() <= 1;
         for &thing in things {
             let (_, section) = new.object.section_of(thing).context("data is nowhere")?;
             let now = shape(new, thing)?;
@@ -326,13 +366,13 @@ fn pair_data(old: &Side<'_>, new: &Side<'_>) -> Result<BTreeMap<usize, Fate>> {
             let shared = twins.iter().copied().find(|&at| share(left[at], thing));
             /* What nobody writes to is as good as another of its kind. What is written to has to be the very one, which
              * its name says if nothing else has it, and otherwise who uses it. */
-            let any = things.len() == 1 || !section.is_written() || harmless;
+            let any = alone || !section.is_written() || harmless;
             if let Some(at) = shared.or_else(|| twins.first().copied().filter(|_| any)) {
                 fates.insert(thing, Fate::Kept(left.remove(at)));
                 continue;
             }
             if section.is_written() && !left.is_empty() && !harmless {
-                if things.len() == 1 {
+                if alone {
                     refuse!(Data, "{name} would start out as something else, and the kernel has used it since it started");
                 }
                 refuse!(Unknown, "several statics are named {name}, and which is which cannot be told");
@@ -364,8 +404,10 @@ fn pair_data(old: &Side<'_>, new: &Side<'_>) -> Result<BTreeMap<usize, Fate>> {
 
 /// Data that only says whether, or how often, something has been said, and data that a tracer reads names from: a second
 /// one does no harm.
-fn throwaway(name: &str, section: &str) -> bool {
-    name == "_rs" || [".data..once", ".data.once", "__tracepoint_str"].iter().any(|known| section.starts_with(known))
+pub fn throwaway(name: &str, section: &str) -> bool {
+    name == "_rs"
+        || name == "__func__"
+        || [".data..once", ".data.once", "__tracepoint_str"].iter().any(|known| section.starts_with(known))
 }
 
 impl Change {
@@ -386,7 +428,7 @@ impl Change {
             }
             for &other in self.after.refers(thing)?.keys() {
                 let to = &self.after.symbols[other];
-                let cold = to.name.strip_suffix(".cold").is_some_and(|name| name == symbol.name);
+                let cold = self.colds.get(&thing) == Some(&other);
                 if to.section.is_some() && (cold || self.new.contains(&other) || self.data.get(&other) == Some(&Fate::Brought)) {
                     left.push(other);
                 }
@@ -397,6 +439,7 @@ impl Change {
 
     /// Whether the forge knows all there is to know about a function that the fix brings.
     fn check_function(&self, function: usize, section: usize) -> Result<()> {
+        check_ends(&self.after, function)?;
         let symbol = &self.after.symbols[function];
         let name = &symbol.name;
         for (at, instruction) in &self.after.code(function).instructions {

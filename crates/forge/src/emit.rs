@@ -19,6 +19,17 @@ use crate::running::{self, Found};
 
 const UD2: [u8; 2] = [0x0f, 0x0b];
 
+/// What the kernel stops its processors with, writes to its own code with and walks stacks with. The engine is in the
+/// middle of it when it puts a jump somewhere.
+const AT_WORK: [&str; 6] = [
+    "kernel/stop_machine.c",
+    "kernel/stacktrace.c",
+    "arch/x86/kernel/alternative.c",
+    "arch/x86/kernel/stacktrace.c",
+    "arch/x86/kernel/static_call.c",
+    "arch/x86/kernel/unwind_orc.c",
+];
+
 /// What the units of a fix have of each other.
 #[derive(Default)]
 pub struct Shared {
@@ -163,9 +174,9 @@ impl<'fix> Emitter<'fix> {
         let mut all = Vec::new();
         for replaced in &self.change.replaced {
             let old = self.find(replaced.before)?;
-            if self.kernel.is_untouchable(old.address) {
+            if self.kernel.is_untouchable(old.address) || AT_WORK.contains(&self.change.unit.source.as_str()) {
                 let name = &self.change.before.symbols[replaced.before].name;
-                refuse!(Untouchable, "{name} may run while the engine is at work on it");
+                refuse!(Untouchable, "{name} runs while the engine is at work, or some task is always inside it");
             }
             let cold = replaced.before_cold.map(|cold| self.find(cold)).transpose()?;
             all.push((old, cold));
@@ -231,14 +242,17 @@ impl<'fix> Emitter<'fix> {
         })
     }
 
-    fn import(&mut self, name: &str, import: Import) -> SymbolId {
+    fn import(&mut self, name: &str, import: Import) -> Result<SymbolId> {
+        if import.moves && self.kernel.is_freed(import.address) {
+            refuse!(OnlyAtBoot, "the changed code uses {name}, which was there only as the kernel started: it");
+        }
         let name = self.imports.name(name, import);
         if let Some(&known) = self.imported.get(&name) {
-            return known;
+            return Ok(known);
         }
         let symbol = self.symbol(&name, SymbolKind::Unknown, None, true);
         self.imported.insert(name, symbol);
-        symbol
+        Ok(symbol)
     }
 
     fn import_named(&mut self, name: &str) -> Result<SymbolId> {
@@ -258,7 +272,7 @@ impl<'fix> Emitter<'fix> {
         if let Some(call) = name.strip_prefix("__SCT__") {
             self.import_named(&format!("__SCK__{call}"))?;
         }
-        Ok(self.import(name, import))
+        self.import(name, import)
     }
 
     fn section(&mut self, name: &str, flags: elf::SectionFlags) -> SectionId {
@@ -474,6 +488,6 @@ impl<'fix> Emitter<'fix> {
         } else {
             self.change.before.symbols[before].name.clone()
         };
-        Ok((self.import(&old, import), addend))
+        Ok((self.import(&old, import)?, addend))
     }
 }

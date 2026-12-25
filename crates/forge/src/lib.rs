@@ -8,8 +8,10 @@
 //!
 //! Whatever cannot be shown to be safe is refused, with the reason: see [`Refusal`].
 
+mod account;
 mod change;
 mod emit;
+mod flow;
 mod history;
 mod kernel;
 mod layout;
@@ -22,6 +24,7 @@ mod tree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
@@ -86,7 +89,8 @@ impl Forge {
         let release = fs::read_to_string(tree.built.join("include/config/kernel.release"))
             .context("the kernel was configured, but not built")?;
         let kernel = Kernel::read(&tree.built.join("vmlinux"), release.trim())?;
-        let before = tree.built.parent().context("the tree is at the root")?.join("before");
+        /* virtax builds a new kernel in the place of the last one, whose files are of no use to it. */
+        let before = tree.built.parent().context("the tree is at the root")?.join("before").join(&kernel.id.build_id);
         fs::create_dir_all(&before)?;
         let (engine, engine_code) = module::engine(&tree, &kernel)?;
         Ok(Self { kernel, most: usize::MAX, tree, before, making: Mutex::new(()), engine, engine_code })
@@ -236,7 +240,7 @@ impl Forge {
     /// Whether any of the files that `patch` changes goes into this kernel.
     #[must_use]
     pub fn concerns(&self, patch: &str) -> bool {
-        files_in(patch).iter().any(|file| !self.tree.units_of(file).is_empty())
+        files_in(patch).iter().any(|file| !self.tree.units_of(file).is_empty() || !self.tree.closed_units_of(file).is_empty())
     }
 
     fn compile(&self, patches: &[Patch]) -> Result<Changes> {
@@ -263,19 +267,26 @@ impl Forge {
             }
         }
         /* What builds the kernel, or is assembled into it, matters only if the C beside it is in this kernel. */
-        if units.is_empty() {
+        let closed = changed.files().iter().flat_map(|file| self.tree.closed_units_of(file)).collect::<BTreeSet<_>>();
+        if units.is_empty() && closed.is_empty() {
             refuse!(NotInThisKernel);
         }
         if let Some(file) = unused {
             refuse!(NotOnlyC, "{file}");
         }
-
-        if units.len() > self.most {
-            return Err(TooMuch(units.len()).into());
+        if units.len() + closed.len() > self.most {
+            return Err(TooMuch(units.len() + closed.len()).into());
         }
 
         let out = changed.place.path().join("out");
         fs::create_dir(&out)?;
+        self.keep(&closed)?;
+        for (unit, object) in &self.tree.compile(&changed.path(), &out, &closed)? {
+            let (before, after) = (fs::read(self.kept(unit))?, fs::read(object)?);
+            if !account::is_same(&objects::Object::parse(&before)?, &objects::Object::parse(&after)?) {
+                refuse!(NotOnlyC, "what {} becomes, which is no C of the kernel's own", unit.source);
+            }
+        }
         let mut changes = Vec::new();
         /* One file for each that was changed tells most of what there is to refuse, long before all of them would. */
         let first =
@@ -283,21 +294,45 @@ impl Forge {
         let rest = units.difference(&first).cloned().collect();
         for units in [first, rest] {
             self.keep(&units)?;
-            for (unit, object) in &self.tree.compile(&changed.path(), &out, &units)? {
+            let made = self.tree.compile(&changed.path(), &out, &units)?.into_iter().collect::<Vec<_>>();
+            let compared = at_once(&made, |(unit, object)| {
                 let (before, after) = (fs::read(self.kept(unit))?, fs::read(object)?);
                 fs::remove_file(object)?;
-                let parsed = (objects::Object::parse(&before)?, objects::Object::parse(&after)?);
-                let Some(change) = change::compare(unit, parsed.0, parsed.1)? else { continue };
-                if let Some(what) = layout::difference(&layout::types(&before)?, &layout::types(&after)?) {
+                /* A file whose code is the same may still make or keep what now looks different to others. */
+                if let Some(what) = layout::disagreement(&before, &after)? {
                     refuse!(Layout, "{what}");
                 }
-                changes.push(change);
+                change::compare(unit, objects::Object::parse(&before)?, objects::Object::parse(&after)?)
+            });
+            for change in compared {
+                changes.extend(change?);
             }
+        }
+        for change in &changes {
+            self.check_moved(change)?;
         }
         if changes.iter().all(|change| change.replaced.is_empty()) {
             refuse!(NotInThisKernel);
         }
         Ok(Changes(changes))
+    }
+
+    /// Refuses what is new in its file, but not in the kernel: it was in another one, and all that nobody compiled anew goes
+    /// on with that.
+    fn check_moved(&self, change: &Change) -> Result<()> {
+        let brought = change.data.iter().filter(|(_, fate)| **fate == change::Fate::Brought).map(|(thing, _)| thing);
+        for &thing in change.new.iter().chain(brought) {
+            let symbol = &change.after.symbols[thing];
+            if symbol.global && self.kernel.global(&symbol.name).is_some() {
+                refuse!(
+                    Unknown,
+                    "{} comes to {} from another file, and the kernel has it there",
+                    symbol.name,
+                    change.unit.source
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Has the kernel's own version of each unit at hand, compiled the way the changed ones will be.
@@ -383,6 +418,28 @@ impl Changes {
             }
         }
     }
+}
+
+/// Does the same with each of `items`, as many at a time as there are processors, and has what came of each in its place.
+fn at_once<Item: Sync, Done: Send>(items: &[Item], work: impl Fn(&Item) -> Result<Done> + Sync) -> Vec<Result<Done>> {
+    let next = AtomicUsize::new(0);
+    let some = || {
+        let take = || {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            items.get(at).map(|item| (at, work(item)))
+        };
+        std::iter::from_fn(take).collect::<Vec<_>>()
+    };
+    let mut done = std::thread::scope(|scope| {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(items.len());
+        let at_work = (0..threads).map(|_| scope.spawn(some)).collect::<Vec<_>>();
+        at_work
+            .into_iter()
+            .flat_map(|one| one.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect::<Vec<_>>()
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, one)| one).collect()
 }
 
 fn function(pair: &Pair, file: &str) -> Function {

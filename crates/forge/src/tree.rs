@@ -35,6 +35,9 @@ pub struct Tree {
     commands: HashMap<Unit, String>,
     /// Which units each file goes into.
     into: HashMap<String, BTreeSet<Unit>>,
+    /// The same of units that are not taken apart, but only seen to stay as they are: what is assembled, what runs before
+    /// the kernel does, and what the kernel hands to programs.
+    into_closed: HashMap<String, BTreeSet<Unit>>,
 }
 
 /// A copy of the tree that a change is made to. Files are shared with the built one until they are changed.
@@ -57,7 +60,13 @@ impl Tree {
     /// Reads the tree `built`, which virtax's `guest/linux/build` made with the image `builder`.
     pub fn read(built: &Path, builder: &str) -> Result<Self> {
         let built = built.canonicalize().with_context(|| format!("{} is not there", built.display()))?;
-        let mut tree = Self { built, builder: builder.to_owned(), commands: HashMap::new(), into: HashMap::new() };
+        let mut tree = Self {
+            built,
+            builder: builder.to_owned(),
+            commands: HashMap::new(),
+            into: HashMap::new(),
+            into_closed: HashMap::new(),
+        };
         let mut left = vec![tree.built.clone()];
         while let Some(directory) = left.pop() {
             for entry in fs::read_dir(&directory)? {
@@ -85,14 +94,9 @@ impl Tree {
             return;
         };
         let source = kept.lines().find_map(|line| line.strip_prefix("source_")?.split_once(" := "));
-        let Some((_, source)) = source.filter(|(_, source)| source.ends_with(".c")) else { return };
-        if object.contains("/boot/")
-            || object.contains("/vdso/")
-            || object.contains("/realmode/")
-            || object.contains("/purgatory/")
-        {
-            return;
-        }
+        let Some((_, source)) = source.filter(|(_, source)| source.ends_with(".c") || source.ends_with(".S")) else { return };
+        /* All of the kernel's own C is compiled for where the kernel is, and nothing else is. */
+        let is_open = source.ends_with(".c") && command.contains(" -mcmodel=kernel ");
         let unit = Unit { object: object.to_owned(), source: source.trim().to_owned() };
         let needs = kept
             .lines()
@@ -102,7 +106,8 @@ impl Tree {
             .map(|line| line.trim().trim_end_matches('\\').trim())
             .filter(|line| !line.is_empty() && !line.starts_with('$') && !line.starts_with('/'));
         for file in needs.chain([unit.source.as_str()]) {
-            self.into.entry(clean(file)).or_default().insert(unit.clone());
+            let into = if is_open { &mut self.into } else { &mut self.into_closed };
+            into.entry(clean(file)).or_default().insert(unit.clone());
         }
         let command = command.split(" ; ").next().unwrap_or(command).trim().to_owned();
         self.commands.insert(unit, command);
@@ -113,7 +118,12 @@ impl Tree {
         self.into.get(file).cloned().unwrap_or_default()
     }
 
-    /// Everything of the kernel that is made of C.
+    /// The units a file goes into that are not taken apart.
+    pub fn closed_units_of(&self, file: &str) -> BTreeSet<Unit> {
+        self.into_closed.get(file).cloned().unwrap_or_default()
+    }
+
+    /// Everything that there is a way to make.
     pub fn units(&self) -> BTreeSet<Unit> {
         self.commands.keys().cloned().collect()
     }
@@ -242,6 +252,93 @@ pub fn files_in(patch: &str) -> Vec<String> {
     by_git.chain(plain).map(ToOwned::to_owned).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    Old,
+    New,
+}
+
+/// One part of a patch: the file it is for, the lines it starts at on both sides, and what whoever made it was told that
+/// it is within, which is the start of a function or the like.
+#[derive(Debug, PartialEq, Eq)]
+struct Hunk {
+    file: String,
+    old: usize,
+    new: usize,
+    within: String,
+}
+
+/// The parts of a patch, in their order.
+fn hunks(patch: &str) -> Vec<Hunk> {
+    let (mut hunks, mut file) = (Vec::new(), String::new());
+    let (mut old_left, mut new_left) = (0, 0);
+    let mut last = "";
+    for line in patch.lines() {
+        if old_left > 0 || new_left > 0 {
+            match line.as_bytes().first() {
+                Some(b'-') => old_left -= 1,
+                Some(b'+') => new_left -= 1,
+                Some(b'\\') => {}
+                _ => (old_left, new_left) = (old_left - 1, new_left - 1),
+            }
+        } else if let Some(name) = line.strip_prefix("+++ ") {
+            let name = name.split('\t').next().unwrap_or(name);
+            let was = last.strip_prefix("--- ").and_then(|name| name.split('\t').next()).unwrap_or_default();
+            file = name.strip_prefix("b/").or_else(|| was.strip_prefix("a/")).unwrap_or(name).to_owned();
+        } else if let Some((ranges, within)) = line.strip_prefix("@@ -").and_then(|line| line.split_once(" @@"))
+            && let Some((old, new)) = ranges.split_once(" +")
+        {
+            let range = |text: &str| -> (usize, i64) {
+                let (from, count) = text.split_once(',').unwrap_or((text, "1"));
+                (from.parse().unwrap_or(0), count.parse().unwrap_or(0))
+            };
+            let ((old, olds), (new, news)) = (range(old), range(new));
+            (old_left, new_left) = (olds, news);
+            hunks.push(Hunk { file: file.clone(), old, new, within: within.trim().to_owned() });
+        }
+        last = line;
+    }
+    hunks
+}
+
+/// How many lines from where the patch says each of its parts went in.
+fn offsets(said: &str) -> Result<Vec<i64>> {
+    let went = said.lines().filter(|line| line.starts_with("Hunk #"));
+    went.map(|line| {
+        let Some((_, moved)) = line.split_once("(offset ") else { return Ok(0) };
+        moved.split(' ').next().and_then(|moved| moved.parse().ok()).with_context(|| format!("patch says {line:?}"))
+    })
+    .collect()
+}
+
+impl Hunk {
+    /// What this part would be within in `text`, `moved` lines from where it says, if that is not what it was made for.
+    /// Lines that are the same can be found in more than one function.
+    fn lands_elsewhere(&self, text: &str, side: Side, moved: i64) -> Option<String> {
+        let line = match side {
+            Side::Old => self.old,
+            Side::New => self.new,
+        };
+        let before = usize::try_from(i64::try_from(line).ok()? + moved).ok()?.saturating_sub(1);
+        if self.within.is_empty() || line == 0 {
+            return None;
+        }
+        let begins = |line: &&str| line.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_' || first == '$');
+        let is_label = |line: &str| {
+            line.split_once(':').is_some_and(|(name, rest)| {
+                name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') && rest.trim_start().is_empty()
+            })
+        };
+        let lines = text.lines().take(before).collect::<Vec<_>>();
+        let mut above = lines.into_iter().rev().filter(begins);
+        /* Git leaves labels out for files that it was told are C, and the line is cut off after some length. */
+        let first = above.next()?;
+        let next = if is_label(first) { above.find(|line| !is_label(line)) } else { None };
+        let is = |line: &str| line.trim_end().starts_with(&self.within);
+        (!is(first) && !next.is_some_and(is)).then(|| next.unwrap_or(first).trim_end().to_owned())
+    }
+}
+
 /// After each change that `diff -U0` shows: the line that is next in the new file, and the number it had in the old one.
 fn moved(diff: &str) -> Vec<(usize, usize)> {
     let side = |text: &str| -> Option<usize> {
@@ -313,13 +410,23 @@ impl Changed<'_> {
         std::io::Write::write_all(&mut stored, patch.as_bytes())?;
         let output = run(Command::new("patch")
             .args(how)
-            .args(["--reject-file=-", "--dry-run", "-i"])
+            .args(["--reject-file=-", "--dry-run", "--verbose", "-i"])
             .arg(stored.path())
+            .env("LC_ALL", "C")
             .current_dir(&tree))?;
         if !output.status.success() {
             let text = said(&output);
             let failed = text.lines().filter(|line| line.contains("FAILED") || line.contains("can't find")).collect::<Vec<_>>();
             refuse!(DoesNotApply, "{}", if failed.is_empty() { text.clone() } else { failed.join("; ") });
+        }
+        let sides = if way == "--reverse" { Side::New } else { Side::Old };
+        let (hunks, offsets) = (hunks(patch), offsets(&said(&output))?);
+        ensure!(hunks.len() == offsets.len(), "of {} parts patch says where {} went", hunks.len(), offsets.len());
+        for (hunk, moved) in hunks.iter().zip(offsets) {
+            let Ok(text) = fs::read(tree.join(&hunk.file)) else { continue };
+            if let Some(other) = hunk.lands_elsewhere(&String::from_utf8_lossy(&text), sides, moved) {
+                refuse!(DoesNotApply, "in {} a part that is for {:?} would go to {other:?}", hunk.file, hunk.within);
+            }
         }
         let output = run(Command::new("patch").args(how).arg("-i").arg(stored.path()).current_dir(&tree))?;
         if !output.status.success() {
@@ -363,6 +470,28 @@ mod tests {
         let text = "a\ny\nz\nb \\\nc\n\nint d;\n\nint e;\n";
         assert_eq!(numbered(text, &[(4, 3)]), "a\ny\nz\n#line 3\nb \\\nc\n\n#line 6\nint d;\n\nint e;\n");
         assert_eq!(numbered("m \\\nn \\\no\np\n", &[(2, 1)]), "m \\\nn \\\no\n#line 3\np\n", "not inside a macro");
+    }
+
+    const PATCH: &str = "diff --git a/f.c b/f.c\nindex 1..2 100644\n--- a/f.c\n+++ b/f.c\n@@ -5,3 +5,3 @@ int second(void)\n {\n--- a\n+++ b\n }\n@@ -9 +9,2 @@\n x\n+y\n";
+
+    #[test]
+    fn the_parts_of_a_patch_are_told_from_its_text() {
+        let hunks = hunks(PATCH);
+        let of = |old, new, within: &str| Hunk { file: "f.c".into(), old, new, within: within.into() };
+        assert_eq!(hunks, [of(5, 5, "int second(void)"), of(9, 9, "")], "a line that is taken away may look like a name");
+        let said = "checking file f.c\nHunk #1 succeeded at 4 (offset -1 lines).\nHunk #2 succeeded at 9.\ndone\n";
+        assert_eq!(offsets(said).unwrap(), [-1, 0]);
+    }
+
+    #[test]
+    fn a_part_that_would_go_to_another_function_is_found() {
+        let text = "int first(void)\n{\n\tx();\n}\n\nint second(void)\n{\n\tx();\nout:\n\ty();\n}\n";
+        let hunk = |within: &str| Hunk { file: "f.c".into(), old: 8, new: 8, within: within.into() };
+        assert_eq!(hunk("int second(void)").lands_elsewhere(text, Side::Old, 0), None);
+        assert_eq!(hunk("int second(void)").lands_elsewhere(text, Side::Old, 2), None, "past a label");
+        assert_eq!(hunk("out:").lands_elsewhere(text, Side::Old, 2), None);
+        assert_eq!(hunk("int second(void)").lands_elsewhere(text, Side::Old, -5).unwrap(), "int first(void)");
+        assert_eq!(hunk("").lands_elsewhere(text, Side::Old, -5), None, "it does not say what it is for");
     }
 
     #[test]
