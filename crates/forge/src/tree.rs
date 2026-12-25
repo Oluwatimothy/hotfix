@@ -169,6 +169,15 @@ impl Tree {
 
     /// Whether `patches` apply to the tree one after the other, found out on copies of nothing but the files they change.
     pub fn applies(&self, patches: &[&str]) -> Result<bool> {
+        self.goes(patches, "--forward")
+    }
+
+    /// Whether the tree has `patches` in it: they can be taken out of it again, the last one first.
+    pub fn has(&self, patches: &[&str]) -> Result<bool> {
+        self.goes(&patches.iter().rev().copied().collect::<Vec<_>>(), "--reverse")
+    }
+
+    fn goes(&self, patches: &[&str], way: &str) -> Result<bool> {
         let place = tempfile::tempdir()?;
         fs::create_dir(place.path().join("tree"))?;
         for file in patches.iter().flat_map(|patch| files_in(patch)).collect::<BTreeSet<_>>() {
@@ -180,7 +189,7 @@ impl Tree {
         }
         let mut copy = Changed { tree: self, place, applied: Vec::new() };
         for patch in patches {
-            match copy.apply(patch) {
+            match copy.patch(patch, way) {
                 Ok(()) => {}
                 Err(error) if error.is::<crate::Refusal>() => return Ok(false),
                 Err(error) => return Err(error),
@@ -275,6 +284,12 @@ impl Changed<'_> {
 
     /// Makes a change to the copy, whole or not at all.
     pub fn apply(&mut self, patch: &str) -> Result<()> {
+        self.patch(patch, "--forward")
+    }
+
+    fn patch(&mut self, patch: &str, way: &str) -> Result<()> {
+        /* A patch that seems to be in already is one that does not apply, and nothing to be clever about. */
+        let how = ["-p1", if way == "--reverse" { "--force" } else { "--batch" }, way, "--fuzz=0", "--no-backup-if-mismatch"];
         let tree = self.path();
         for file in files_in(patch) {
             ensure!(!file.split('/').any(|part| part == ".."), "{file} is outside the kernel");
@@ -289,7 +304,8 @@ impl Changed<'_> {
         let mut stored = tempfile::NamedTempFile::new()?;
         std::io::Write::write_all(&mut stored, patch.as_bytes())?;
         let output = run(Command::new("patch")
-            .args(["-p1", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "--reject-file=-", "--dry-run", "-i"])
+            .args(how)
+            .args(["--reject-file=-", "--dry-run", "-i"])
             .arg(stored.path())
             .current_dir(&tree))?;
         if !output.status.success() {
@@ -298,7 +314,8 @@ impl Changed<'_> {
             refuse!(DoesNotApply, "{}", if failed.is_empty() { text.clone() } else { failed.join("; ") });
         }
         let output = run(Command::new("patch")
-            .args(["-p1", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-i"])
+            .args(how)
+            .arg("-i")
             .arg(stored.path())
             .current_dir(&tree))?;
         if !output.status.success() {

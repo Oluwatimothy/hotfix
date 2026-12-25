@@ -27,6 +27,7 @@ const AT_ONCE: usize = 64;
 pub struct Rolled {
     pub right: usize,
     pub ready: usize,
+    pub open: usize,
     pub not: usize,
     pub hurt: usize,
     pub beyond: usize,
@@ -39,6 +40,7 @@ impl Rolled {
         *match standing {
             Standing::Right => &mut self.right,
             Standing::Ready => &mut self.ready,
+            Standing::Open(_) => &mut self.open,
             Standing::Not(_) => &mut self.not,
             Standing::Hurt(_) => &mut self.hurt,
             Standing::Beyond(_) => &mut self.beyond,
@@ -276,7 +278,7 @@ impl Fleet {
 
     /// Whether the machines that were changed are still well.
     pub(crate) async fn look_again(&self, seen: &mut [Seen]) {
-        for seen in seen.iter_mut().filter(|seen| seen.told && seen.standing == Standing::Right) {
+        for seen in seen.iter_mut().filter(|seen| seen.told && seen.standing.is_well()) {
             let Some(before) = seen.report.as_ref().map(|report| report.tainted) else { continue };
             let handle = self.client.machine(&seen.machine.id);
             let why = match agent::look(&handle, &self.service, agent::STILL_THERE_WITHIN).await {

@@ -71,6 +71,7 @@ impl From<&Seen> for Row {
         let (standing, why) = match &seen.standing {
             Standing::Right => ("right", ""),
             Standing::Ready => ("ready", ""),
+            Standing::Open(why) => ("open", why.as_str()),
             Standing::Not(why) => ("not", why.as_str()),
             Standing::Hurt(why) => ("hurt", why.as_str()),
             Standing::Beyond(why) => ("beyond", why.as_str()),

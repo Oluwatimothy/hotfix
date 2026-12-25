@@ -76,6 +76,25 @@ pub struct Part {
     pub sha256: String,
 }
 
+/// Why a kernel needs nothing done for it to be as the fix would make it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Needless {
+    /// It was built of source that has the change.
+    HasIt,
+    /// The change is to code that was not built into it.
+    NotInIt,
+}
+
+impl std::fmt::Display for Needless {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::HasIt => "this kernel has the change already",
+            Self::NotInIt => "this kernel does not have the code that the change is to",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     /// The name the kernel knows it by, made of what it was forged from.
@@ -88,6 +107,9 @@ pub struct Manifest {
     /// How many bytes of it there are.
     pub text_size: u64,
     pub commits: Vec<Commit>,
+    /// Set when the file has no code, and is there to say, signed, that this kernel needs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needless: Option<Needless>,
     pub functions: Vec<Function>,
     pub engine: Module,
     pub code: Module,
@@ -207,6 +229,8 @@ mod tests {
                 id: "hf_1".into(),
                 name: "one".into(),
                 text: 0xffff_ffff_8100_0000,
+                text_size: 0x100_0000,
+                needless: None,
                 kernel: Kernel { release: "6.18.66".into(), build_id: "ab".into() },
                 commits: Vec::new(),
                 functions: Vec::new(),

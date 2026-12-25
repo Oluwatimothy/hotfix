@@ -26,7 +26,7 @@ pub struct Rehearsed {
 impl Rehearsed {
     #[must_use]
     pub fn went_well(&self) -> bool {
-        self.standing == Standing::Right
+        self.standing.is_well()
     }
 }
 
@@ -46,7 +46,7 @@ impl Fleet {
             let seen = self.changed(&copy.machine, wanted, soak).await;
             kernel = seen.report.as_ref().map_or(kernel, |report| report.build_id.clone());
             standing = seen.standing;
-            if standing != Standing::Right {
+            if !standing.is_well() {
                 break;
             }
         }

@@ -59,9 +59,7 @@ fn line(seen: &Seen) -> String {
         Standing::Ready => format!("{}, gets them as it wakes", machine.phase),
         standing => standing.to_string(),
     };
-    let not_made = seen.not_made.iter().cloned().collect::<Vec<_>>().join(", ");
-    let not_made = if not_made.is_empty() { not_made } else { format!("; nobody made {not_made} for its kernel") };
-    format!("{}  {name:<20} {how}{not_made}  ({:.0} ms)", machine.id, seen.took.as_secs_f64() * 1e3)
+    format!("{}  {name:<20} {how}  ({:.0} ms)", machine.id, seen.took.as_secs_f64() * 1e3)
 }
 
 fn rehearsal(rehearsed: &Rehearsed) -> String {
@@ -88,6 +86,7 @@ fn printing() -> (mpsc::Sender<Said>, tokio::task::JoinHandle<()>) {
 fn sum(rolled: &Rolled) -> ExitCode {
     let mut parts = vec![format!("{} as wanted", rolled.right), format!("{} ready for when they wake", rolled.ready)];
     for (count, what) in [
+        (rolled.open, "still open, for nobody forged a fix for their kernel"),
         (rolled.not, "not yet as wanted"),
         (rolled.hurt, "hurt"),
         (rolled.beyond, "left alone"),
@@ -98,7 +97,7 @@ fn sum(rolled: &Rolled) -> ExitCode {
         }
     }
     println!("{}", parts.join(", "));
-    if rolled.not + rolled.hurt + rolled.spared == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    if rolled.open + rolled.not + rolled.hurt + rolled.spared == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 #[tokio::main]

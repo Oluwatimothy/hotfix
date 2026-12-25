@@ -44,6 +44,9 @@ pub enum Standing {
     Right,
     /// It sleeps, and gets what is wanted before virtax shows it as running again.
     Ready,
+    /// It has all that there is for its kernel, or gets it as it wakes. But something is wanted that nobody made for that
+    /// kernel, so there the fault still is.
+    Open(String),
     /// It is not as it is wanted, and will be tried again: why.
     Not(String),
     /// Its kernel reported a fault since the change.
@@ -52,11 +55,20 @@ pub enum Standing {
     Beyond(String),
 }
 
+impl Standing {
+    /// Whether the kernel has all there is for it.
+    #[must_use]
+    pub fn is_well(&self) -> bool {
+        matches!(self, Self::Right | Self::Open(_))
+    }
+}
+
 impl fmt::Display for Standing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Right => f.write_str("as wanted"),
             Self::Ready => f.write_str("as wanted once it wakes"),
+            Self::Open(why) => write!(f, "still open: {why}"),
             Self::Not(why) => write!(f, "not as wanted: {why}"),
             Self::Hurt(why) => write!(f, "hurt: {why}"),
             Self::Beyond(why) => write!(f, "left alone: {why}"),
@@ -145,6 +157,10 @@ impl Fleet {
             };
             done.unwrap_or_else(|error| Standing::Not(format!("{error:#}")))
         };
+        if matches!(seen.standing, Standing::Right | Standing::Ready) && !seen.not_made.is_empty() {
+            let names = seen.not_made.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+            seen.standing = Standing::Open(format!("nobody forged {names} for its kernel"));
+        }
         seen.took = begun.elapsed();
         seen
     }

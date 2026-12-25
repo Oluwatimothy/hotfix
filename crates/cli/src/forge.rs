@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use hotfix_fix::{Commit, Fix, Manifest, part_of};
+use hotfix_fix::{Commit, Fix, Manifest, Needless, part_of};
 use hotfix_forge::{Forge, History, Patch, Refusal};
 
 use crate::{ForgeArgs, keys};
@@ -34,6 +34,7 @@ pub fn forge(args: &ForgeArgs) -> Result<ExitCode> {
     eprintln!("Linux {}, build {}", forge.kernel.id.release, forge.kernel.id.build_id);
 
     let forged = match (&patches[..], &history) {
+        _ if forge.has(&patches)? => forge.nothing_to_do(&args.name, &patches, Needless::HasIt),
         /* One commit out of a history can bring what it needs along. */
         ([one], Some(history)) if !Path::new(&args.changes[0]).is_file() => {
             forge.forge_after(&args.name, one, history, probe)
@@ -44,8 +45,12 @@ pub fn forge(args: &ForgeArgs) -> Result<ExitCode> {
         Ok(fix) => fix,
         Err(error) => {
             let Some(refusal) = error.downcast_ref::<Refusal>() else { return Err(error) };
-            eprintln!("refused, {}: {refusal}", refusal.kind());
-            return Ok(ExitCode::FAILURE);
+            if matches!(refusal, Refusal::NotInThisKernel) && Forge::only_c(&patches) {
+                forge.nothing_to_do(&args.name, &patches, Needless::NotInIt)?
+            } else {
+                eprintln!("refused, {}: {refusal}", refusal.kind());
+                return Ok(ExitCode::FAILURE);
+            }
         }
     };
     let file = args.out.join(format!("{}-{}.hotfix", args.name, &fix.manifest.kernel.build_id[..12]));
@@ -60,6 +65,9 @@ fn describe(manifest: &Manifest) {
     for commit in &manifest.commits {
         let needed = if commit.needed { "  (needed for it)" } else { "" };
         println!("  {}  {}{needed}", &commit.id[..commit.id.len().min(12)], commit.title);
+    }
+    if let Some(why) = &manifest.needless {
+        println!("  nothing to do: {why}");
     }
     for function in &manifest.functions {
         println!("  {}  {} at {:#x}, {} bytes, now {}", function.file, function.name, function.address, function.size, function.new_size);

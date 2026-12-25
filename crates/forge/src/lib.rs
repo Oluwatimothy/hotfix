@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
-use hotfix_fix::{Commit, Fix, Function, Import, Manifest, Module, part_of};
+use hotfix_fix::{Commit, Fix, Function, Import, Manifest, Module, Needless, part_of};
 
 pub use history::History;
 pub use kernel::Kernel;
@@ -115,25 +115,66 @@ impl Forge {
             .zip(files)
             .flat_map(|(emitted, file)| emitted.pairs.iter().map(move |pair| function(pair, &file)))
             .collect();
-        let edge = |name: &str| self.kernel.global(name).map(|symbol| symbol.address).with_context(|| format!("the kernel has no {name}"));
-        let (text, end) = (edge("_text")?, edge("_etext")?);
         Ok(Fix {
             manifest: Manifest {
-                id,
-                name: name.to_owned(),
-                kernel: self.kernel.id.clone(),
-                text,
-                text_size: end - text,
-                commits: patches.iter().map(|patch| patch.commit.clone()).collect(),
                 functions,
                 engine: self.engine.clone(),
                 code: Module { part: part_of(&code), imports: imports.0 },
                 probe: probe.as_deref().map(part_of),
+                ..self.manifest(id, name, patches)?
             },
             engine: self.engine_code.clone(),
             code,
             probe,
         })
+    }
+
+    /// What there is to say of any file for this kernel, whatever is in it.
+    fn manifest(&self, id: String, name: &str, patches: &[Patch]) -> Result<Manifest> {
+        let edge = |name: &str| self.kernel.global(name).map(|symbol| symbol.address).with_context(|| format!("the kernel has no {name}"));
+        let (text, end) = (edge("_text")?, edge("_etext")?);
+        let nothing = Module { part: part_of(&[]), imports: BTreeMap::new() };
+        Ok(Manifest {
+            id,
+            name: name.to_owned(),
+            kernel: self.kernel.id.clone(),
+            text,
+            text_size: end - text,
+            commits: patches.iter().map(|patch| patch.commit.clone()).collect(),
+            needless: None,
+            functions: Vec::new(),
+            engine: nothing.clone(),
+            code: nothing,
+            probe: None,
+        })
+    }
+
+    /// Whether the kernel was built of source that has `patches` in it.
+    ///
+    /// # Errors
+    ///
+    /// When that cannot be found out.
+    pub fn has(&self, patches: &[Patch]) -> Result<bool> {
+        let patches = patches.iter().map(|patch| patch.text.as_str()).collect::<Vec<_>>();
+        /* One that could go in as well is not known to be there. */
+        Ok(patches.iter().all(|patch| !files_in(patch).is_empty()) && self.tree.has(&patches)? && !self.tree.applies(&patches)?)
+    }
+
+    /// Whether `patches` are to nothing but C, of which alone the forge knows what became of it in the kernel.
+    #[must_use]
+    pub fn only_c(patches: &[Patch]) -> bool {
+        let files = patches.iter().flat_map(|patch| files_in(&patch.text)).collect::<Vec<_>>();
+        !files.is_empty() && files.iter().all(|file| file.ends_with(".c") || file.ends_with(".h"))
+    }
+
+    /// A file that brings no code, and says that this kernel needs none of `patches`.
+    ///
+    /// # Errors
+    ///
+    /// When the kernel does not have what every kernel has.
+    pub fn nothing_to_do(&self, name: &str, patches: &[Patch], why: Needless) -> Result<Fix> {
+        let manifest = Manifest { needless: Some(why), ..self.manifest(self.id(patches), name, patches)? };
+        Ok(Fix { manifest, engine: Vec::new(), code: Vec::new(), probe: None })
     }
 
     /// The same changes to the same kernel by the same forge are the same fix.

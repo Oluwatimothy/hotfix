@@ -18,7 +18,7 @@ h2 code { font-weight: 400; color: var(--soft); }
 .right { background: var(--ink) !important; }
 .ready { background: linear-gradient(to top, var(--ink) 50%, transparent 50%) !important; }
 .hurt { border-color: var(--patch) !important; background: var(--patch) !important; }
-.not { border-color: var(--patch) !important; }
+.not, .open { border-color: var(--patch) !important; }
 .beyond { border-style: dotted !important; }
 .map { display: block; width: 100%; height: 44px; margin: 4px 0 2px; }
 .map rect { fill: var(--stripe); }
@@ -45,7 +45,7 @@ td.why { color: var(--patch); width: 40%; }
 <div id="wall" aria-hidden="true"></div>
 <p id="key">
   <span><i class="right"></i>has every fix in force</span><span><i class="ready"></i>sleeps, and gets them as it wakes</span>
-  <span><i class="not"></i>not yet</span><span><i class="hurt"></i>hurt</span><span><i class="beyond"></i>left alone</span>
+  <span><i class="not"></i>not fixed</span><span><i class="hurt"></i>hurt</span><span><i class="beyond"></i>left alone</span>
 </p>
 <main id="kernels"></main>
 <section id="tried" hidden><h2>Rehearsals</h2><table><tbody></tbody></table></section>
@@ -64,11 +64,12 @@ const short = id => id.slice(0, 12);
 
 function says(board, machines) {
   const of = standing => machines.filter(machine => machine.standing === standing).length;
-  const [right, ready, not, hurt] = ["right", "ready", "not", "hurt"].map(of);
+  const [right, ready, not, hurt] = ["right", "ready", "not", "hurt"].map(of), open = of("open");
   if (!board.fixes.length) return "No fix is wanted.";
   if (board.halted) return `Stopped: ${board.halted}.`;
   if (hurt) return `${count(hurt, "machine is", "machines are")} hurt.`;
   if (not) return board.rolling ? `${right + ready} of ${count(machines.length, "machine")} done.` : `${count(not, "machine is", "machines are")} not as wanted.`;
+  if (open) return `${count(open, "machine is", "machines are")} still open.`;
   if (ready) return `${count(right, "machine is", "machines are")} fixed, and ${ready} will be on waking.`;
   return machines.length === 1 ? "The one machine is fixed." : `All ${machines.length} machines are fixed.`;
 }
@@ -85,14 +86,15 @@ function map(fixes) {
   return strip;
 }
 
+const needless = { has_it: "This kernel has the change already.", not_in_it: "This kernel does not have the code that the change is to." };
 function about(fix) {
   const why = fix.commits.map(commit => el("p", commit.needed ? { class: "needed" } : {}, el("code", {}, short(commit.id)), ` ${commit.title}${commit.needed ? " (needed for it)" : ""}`));
   const names = fix.functions.map(one => one.name).join(", ");
   return el("div", { class: "fix" }, el("div", {}, el("b", {}, fix.name), el("br"), el("code", { class: "soft" }, fix.id)),
-    el("div", {}, ...why, el("p", { class: "soft" }, el("code", {}, names))));
+    el("div", {}, ...why, el("p", { class: "soft" }, fix.needless ? needless[fix.needless] : el("code", {}, names))));
 }
 
-const order = ["hurt", "not", "beyond", "ready", "right"];
+const order = ["hurt", "open", "not", "beyond", "ready", "right"];
 const head = () => el("tr", {}, el("th", { colspan: 2 }, "machine"), el("th", { class: "wide" }), el("th"), el("th"), el("th", {}, "stood still for"));
 function row([id, machine]) {
   return el("tr", {}, el("td", {}, el("i", { class: machine.standing })), el("td", {}, machine.name || "–"), el("td", { class: "wide" }, el("code", { class: "soft" }, id)),

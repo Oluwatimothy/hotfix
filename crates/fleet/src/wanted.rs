@@ -74,19 +74,21 @@ impl Wanted {
         self.0.is_empty()
     }
 
-    /// Those for the kernel with this build id, or all of them for a kernel that is not known.
+    /// Those that the kernel with this build id is to have, or that any is for a kernel that is not known.
     pub fn for_kernel<'fixes>(&'fixes self, build_id: Option<&'fixes str>) -> impl Iterator<Item = &'fixes One> {
-        self.0.iter().filter(move |one| build_id.is_none_or(|id| one.manifest.kernel.build_id == id))
+        let its = move |one: &&One| build_id.is_none_or(|id| one.manifest.kernel.build_id == id);
+        self.0.iter().filter(its).filter(|one| one.manifest.needless.is_none())
     }
 
-    /// The names of the fixes that there is no file of for this kernel, though there is for another.
+    /// The names of the fixes that there is no file of for this kernel, though there is for another. A file that says
+    /// that the kernel needs nothing is one.
     #[must_use]
     pub fn not_made_for(&self, build_id: &str) -> BTreeSet<String> {
-        let mut names = self.0.iter().map(|one| one.manifest.name.clone()).collect::<BTreeSet<_>>();
-        for one in self.for_kernel(Some(build_id)) {
-            names.remove(&one.manifest.name);
-        }
-        names
+        let names = |its: bool| {
+            let files = self.0.iter().filter(move |one| !its || one.manifest.kernel.build_id == build_id);
+            files.map(|one| one.manifest.name.clone()).collect::<BTreeSet<_>>()
+        };
+        &names(false) - &names(true)
     }
 
     /// The fixes in a few letters: the same for the same fixes, whatever else there is.
@@ -109,7 +111,7 @@ impl Wanted {
 
 #[cfg(test)]
 mod tests {
-    use hotfix_fix::{Function, Kernel, Module};
+    use hotfix_fix::{Function, Kernel, Module, Needless};
 
     use super::*;
 
@@ -122,6 +124,7 @@ mod tests {
             kernel: Kernel { release: "6".into(), build_id: build_id.into() },
             text: 0,
             text_size: 0,
+            needless: None,
             commits: Vec::new(),
             functions: vec![function],
             engine: module.clone(),
@@ -140,6 +143,19 @@ mod tests {
         assert_eq!(wanted.order(9, None, |_| false).fixes.len(), 3, "whichever kernel it turns out to have");
         assert_eq!(wanted.not_made_for("bb").into_iter().collect::<Vec<_>>(), ["pipe"]);
         assert_ne!(wanted.mark("aa"), wanted.mark("bb"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_kernel_that_needs_nothing_is_not_one_that_was_forgotten() -> Result<()> {
+        let mut has_it = one("hf_2", "keys", "bb", 1);
+        let manifest = Arc::make_mut(&mut has_it.manifest);
+        (manifest.needless, manifest.functions) = (Some(Needless::HasIt), Vec::new());
+        let wanted = Wanted::of(vec![one("hf_1", "keys", "aa", 1), has_it])?;
+        assert!(wanted.not_made_for("bb").is_empty() && wanted.not_made_for("aa").is_empty());
+        assert_eq!(wanted.not_made_for("cc").into_iter().collect::<Vec<_>>(), ["keys"]);
+        assert!(wanted.order(9, Some("bb"), |_| false).fixes.is_empty());
+        assert_eq!(wanted.order(9, None, |_| false).fixes.len(), 1);
         Ok(())
     }
 
