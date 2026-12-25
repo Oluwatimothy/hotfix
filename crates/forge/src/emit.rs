@@ -133,9 +133,11 @@ impl<'fix> Emitter<'fix> {
         let mut pairs = Vec::new();
         for ((old, cold), replaced) in old.into_iter().zip(&self.change.replaced) {
             let symbol = &self.change.after.symbols[replaced.after];
-            let (_, section, offset) = self.placed[&replaced.after];
+            let (id, section, offset) = self.placed[&replaced.after];
+            /* As it was written: of two names of one place with two sizes, the kernel's checker makes two functions. */
+            let size = self.out.symbol(id).size;
             let new = format!("hotfix_new_{}_{}", self.number, pairs.len());
-            self.symbol(&new, SymbolKind::Text, Some((section, offset, symbol.size)), true);
+            self.symbol(&new, SymbolKind::Text, Some((section, offset, size)), true);
             let mut import = |found: &Found, name: String| self.imports.name(&name, Import { address: found.address, moves: true });
             let old_import = import(&old, format!("{}..old", symbol.name));
             let cold = cold.map(|cold| {

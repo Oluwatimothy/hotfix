@@ -20,6 +20,10 @@ required-features = ["service"]
 name = "by-hand"
 required-features = ["service"]
 
+[[example]]
+name = "turns"
+required-features = ["service"]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

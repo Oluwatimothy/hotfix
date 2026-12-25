@@ -102,7 +102,7 @@ impl Forge {
         let changes = self.compile(patches)?;
         let mut imports = Imports::default();
         let (emitted, files) = self.emit(&changes, &mut imports)?;
-        let id = self.id(patches);
+        let id = self.id(patches, probe.as_deref());
         let code = module::fix(&self.tree, &self.kernel, &id, &emitted)?;
         /* The module's own glue uses a few things of the kernel too, by name. */
         for name in hotfix_fix::undefined(&code)? {
@@ -173,14 +173,15 @@ impl Forge {
     ///
     /// When the kernel does not have what every kernel has.
     pub fn nothing_to_do(&self, name: &str, patches: &[Patch], why: Needless) -> Result<Fix> {
-        let manifest = Manifest { needless: Some(why), ..self.manifest(self.id(patches), name, patches)? };
+        let manifest = Manifest { needless: Some(why), ..self.manifest(self.id(patches, None), name, patches)? };
         Ok(Fix { manifest, engine: Vec::new(), code: Vec::new(), probe: None })
     }
 
-    /// The same changes to the same kernel by the same forge are the same fix.
-    fn id(&self, patches: &[Patch]) -> String {
+    /// The same changes to the same kernel by the same forge, with the same test, are the same fix.
+    fn id(&self, patches: &[Patch], probe: Option<&[u8]>) -> String {
         let mut from = vec![self.kernel.id.build_id.clone(), self.engine.part.sha256.clone()];
         from.extend(patches.iter().map(|patch| patch.text.clone()));
+        from.extend(probe.map(|probe| part_of(probe).sha256));
         format!("hf_{}", &part_of(from.join("\0").as_bytes()).sha256[..16])
     }
 
