@@ -9,7 +9,7 @@
 * { box-sizing: border-box; margin: 0; }
 body { background: var(--paper); color: var(--ink); font: 15px/1.45 "Helvetica Neue", Helvetica, Arial, sans-serif; padding: 28px clamp(16px, 4vw, 56px) 64px; }
 code { font: 13px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
-h1 { font-size: clamp(26px, 4.2vw, 46px); line-height: 1.08; font-weight: 700; letter-spacing: -.022em; max-width: 22ch; min-height: 2.16em; }
+h1 { font-size: clamp(26px, 4.2vw, 46px); line-height: 1.08; font-weight: 700; letter-spacing: -.022em; max-width: 34ch; }
 h2 { font-size: 15px; font-weight: 700; margin: 40px 0 10px; padding-top: 8px; border-top: 2px solid var(--ink); display: flex; gap: 1em; align-items: baseline; }
 h2 code { font-weight: 400; color: var(--soft); }
 #word { font-size: 17px; max-width: 70ch; margin-top: 12px; min-height: 1.45em; color: var(--patch); }
@@ -74,6 +74,13 @@ function says(board, machines) {
   return machines.length === 1 ? "The one machine is fixed." : `All ${machines.length} machines are fixed.`;
 }
 
+function halted(board) {
+  const hurt = Object.values(board.machines).find(machine => machine.standing === "hurt");
+  const bad = board.rehearsals.find(one => !one.well);
+  const how = hurt ? `${hurt.name}: ${hurt.why}. ` : bad ? `On a copy of ${board.machines[bad.of]?.name || bad.of}: ${bad.how}. ` : "";
+  return `${how}Nothing more is changed until the directory is.`;
+}
+
 function map(fixes) {
   const { text, text_size } = fixes[0], size = Number(text_size);
   const strip = el("svg", { class: "map", viewBox: "0 0 1000 44", preserveAspectRatio: "none", role: "img" }, el("rect", { width: 1000, height: 44 }));
@@ -105,7 +112,7 @@ function row([id, machine]) {
 function show(board) {
   const machines = Object.entries(board.machines);
   $("says").textContent = says(board, machines.map(([, machine]) => machine));
-  $("word").textContent = board.trouble ?? board.cluster ?? (board.halted ? "Nothing more is changed until the directory is." : board.rolling ? "Rolling out." : "");
+  $("word").textContent = board.trouble ?? board.cluster ?? (board.halted ? halted(board) : board.rolling ? "Rolling out." : "");
   $("wall").replaceChildren(...machines.map(([id, machine]) => el("i", { class: machine.standing, title: `${machine.name} ${id}` })));
   const kernels = new Map();
   for (const fix of board.fixes) {
@@ -118,7 +125,7 @@ function show(board) {
     kernels.get(kernel).machines.push(one);
   }
   $("kernels").replaceChildren(...[...kernels].map(([build, { release, fixes, machines }]) => {
-    machines.sort(([, a], [, b]) => order.indexOf(a.standing) - order.indexOf(b.standing) || a.name.localeCompare(b.name));
+    machines.sort(([, a], [, b]) => order.indexOf(a.standing) - order.indexOf(b.standing) || a.name.localeCompare(b.name, undefined, { numeric: true }));
     const title = el("h2", {}, release ? `Linux ${release}` : build ? "A kernel that no fix was made for" : "Not asked yet which kernel", el("code", {}, short(build)));
     const maps = fixes.length ? [map(fixes), el("p", { class: "ends" }, el("code", {}, "_text"), el("code", {}, "_etext"))] : [];
     return el("section", {}, title, ...maps, ...fixes.map(about), el("table", {}, el("thead", {}, head()), el("tbody", {}, ...machines.map(row))));
