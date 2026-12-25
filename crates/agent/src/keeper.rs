@@ -325,6 +325,7 @@ mod tests {
             name: "a fix".into(),
             kernel: kernel(build_id),
             text: 0,
+            text_size: 0,
             commits: Vec::new(),
             functions: Vec::new(),
             engine: module(b"e"),

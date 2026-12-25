@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Context, Result};
 use hotfix_fix::Import;
+use iced_x86::FlowControl;
 use object::write::{self, Relocation, SectionId, Symbol, SymbolId, SymbolSection};
 use object::{Architecture, BinaryFormat, Endianness, RelocationFlags, SectionFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope, elf};
 
@@ -13,6 +14,8 @@ use crate::kernel::Kernel;
 use crate::objects::{Code, Kind, Object, Reloc, Target, branch};
 use crate::refusal::refuse;
 use crate::running::{self, Found};
+
+const UD2: [u8; 2] = [0x0f, 0x0b];
 
 /// What the units of a fix have of each other.
 #[derive(Default)]
@@ -264,10 +267,17 @@ impl<'fix> Emitter<'fix> {
         if symbol.kind == Kind::Function {
             let prefix = self.change.prefix(thing);
             let section = self.section(if symbol.name.ends_with(".cold") { ".text.unlikely" } else { ".text" }, from.flags);
-            let bytes = &from.data[usize::try_from(symbol.offset - prefix)?..usize::try_from(symbol.offset + symbol.size)?];
-            let offset = self.out.append_section_data(section, bytes, 16) + prefix;
+            let mut bytes = from.data[usize::try_from(symbol.offset - prefix)?..usize::try_from(symbol.offset + symbol.size)?].to_vec();
+            /* It may end with a call of something that does not return. The kernel's checker knows that of what it sees
+             * the code of or has on its list, and of anything else wants to know what comes after. */
+            let ends_calling = after.code(thing).instructions.last().is_some_and(|(_, last)| last.flow_control() == FlowControl::Call);
+            if ends_calling {
+                bytes.extend(UD2);
+            }
+            let size = bytes.len() as u64 - prefix;
+            let offset = self.out.append_section_data(section, &bytes, 16) + prefix;
             let global = self.change.new.contains(&thing) && symbol.global;
-            let id = self.symbol(&symbol.name, SymbolKind::Text, Some((section, offset, symbol.size)), global);
+            let id = self.symbol(&symbol.name, SymbolKind::Text, Some((section, offset, size)), global);
             self.placed.insert(thing, (id, section, offset));
             return Ok(());
         }
@@ -423,6 +433,10 @@ impl<'fix> Emitter<'fix> {
                 Kind::Section => (self.out.section_symbol(into), addend + i64::try_from(start)?),
                 _ => (placed, addend),
             });
+        }
+        /* The checker finds the key of a static call by the call's own name. */
+        if symbol.name.starts_with("__SCT__") && self.kernel.global(&symbol.name).is_some() {
+            return Ok((self.import_named(&symbol.name)?, addend));
         }
         let before = match self.change.data.get(&thing) {
             Some(Fate::Kept(before)) => Some(*before),

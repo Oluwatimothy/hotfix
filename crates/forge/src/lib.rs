@@ -115,12 +115,15 @@ impl Forge {
             .zip(files)
             .flat_map(|(emitted, file)| emitted.pairs.iter().map(move |pair| function(pair, &file)))
             .collect();
+        let edge = |name: &str| self.kernel.global(name).map(|symbol| symbol.address).with_context(|| format!("the kernel has no {name}"));
+        let (text, end) = (edge("_text")?, edge("_etext")?);
         Ok(Fix {
             manifest: Manifest {
                 id,
                 name: name.to_owned(),
                 kernel: self.kernel.id.clone(),
-                text: self.kernel.global("_text").context("the kernel has no _text")?.address,
+                text,
+                text_size: end - text,
                 commits: patches.iter().map(|patch| patch.commit.clone()).collect(),
                 functions,
                 engine: self.engine.clone(),
@@ -193,6 +196,9 @@ impl Forge {
     }
 
     fn compile(&self, patches: &[Patch]) -> Result<Changes> {
+        if let Some(patch) = patches.iter().find(|patch| files_in(&patch.text).is_empty()) {
+            refuse!(DoesNotApply, "{:?} names no file that it changes", patch.commit.title);
+        }
         if !patches.iter().any(|patch| self.concerns(&patch.text)) {
             refuse!(NotInThisKernel);
         }
@@ -243,7 +249,7 @@ impl Forge {
                 changes.push(change);
             }
         }
-        if changes.is_empty() {
+        if changes.iter().all(|change| change.replaced.is_empty()) {
             refuse!(NotInThisKernel);
         }
         Ok(Changes(changes))
@@ -282,6 +288,9 @@ impl Forge {
         let (mut emitted, mut files) = (Vec::new(), Vec::new());
         for (number, (change, also)) in changes.0.iter().zip(&also).enumerate() {
             let needs = change.needs(also)?;
+            if needs.is_empty() {
+                continue;
+            }
             let one = Emitter::new(&self.kernel, change, imports, &shared, number)?.emit(&needs)?;
             emitted.push(one);
             files.push(change.unit.source.clone());

@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hotfix</title>
+<style>
+:root { color-scheme: light dark; --paper: #fff; --ink: #14140f; --soft: #6d6d66; --line: #d4d4cd; --patch: #e14a00; --stripe: #ecece7; }
+@media (prefers-color-scheme: dark) { :root { --paper: #121210; --ink: #ecece4; --soft: #95958c; --line: #35352f; --patch: #ff6a1f; --stripe: #1f1f1b; } }
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--paper); color: var(--ink); font: 15px/1.45 "Helvetica Neue", Helvetica, Arial, sans-serif; padding: 28px clamp(16px, 4vw, 56px) 64px; }
+code { font: 13px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+h1 { font-size: clamp(26px, 4.2vw, 46px); line-height: 1.08; font-weight: 700; letter-spacing: -.022em; max-width: 22ch; min-height: 2.16em; }
+h2 { font-size: 15px; font-weight: 700; margin: 40px 0 10px; padding-top: 8px; border-top: 2px solid var(--ink); display: flex; gap: 1em; align-items: baseline; }
+h2 code { font-weight: 400; color: var(--soft); }
+#word { font-size: 17px; max-width: 70ch; margin-top: 12px; min-height: 1.45em; color: var(--patch); }
+#wall { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 28px; }
+#wall i { width: 26px; height: 26px; border: 2px solid var(--ink); background: none; }
+.right { background: var(--ink) !important; }
+.ready { background: linear-gradient(to top, var(--ink) 50%, transparent 50%) !important; }
+.hurt { border-color: var(--patch) !important; background: var(--patch) !important; }
+.not { border-color: var(--patch) !important; }
+.beyond { border-style: dotted !important; }
+.map { display: block; width: 100%; height: 44px; margin: 4px 0 2px; }
+.map rect { fill: var(--stripe); }
+.map line { stroke: var(--patch); stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+.ends { display: flex; justify-content: space-between; color: var(--soft); }
+.fix { display: grid; grid-template-columns: minmax(9em, 14em) 1fr; gap: 2px 24px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+.fix b { font-size: 17px; }
+.fix p { max-width: 80ch; }
+.fix .needed, .soft { color: var(--soft); }
+table { width: 100%; border-collapse: collapse; }
+td { padding: 6px 24px 6px 0; border-bottom: 1px solid var(--line); vertical-align: baseline; }
+td:first-child { width: 26px; padding-right: 10px; }
+td i { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--ink); }
+td:last-child, th:last-child { padding-right: 0; }
+th { padding: 14px 24px 4px 0; text-align: left; font-weight: 400; font-size: 13px; color: var(--soft); }
+th:last-child, td.number { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.why { color: var(--patch); width: 40%; }
+#key { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 12px; color: var(--soft); font-size: 13px; }
+#key i { display: inline-block; width: 11px; height: 11px; border: 2px solid var(--ink); margin-right: 7px; vertical-align: -1px; }
+@media (max-width: 700px) { .fix { grid-template-columns: 1fr; } .wide { display: none; } }
+</style>
+<h1 id="says" aria-live="polite">Waiting for the fleet.</h1>
+<p id="word" role="status"></p>
+<div id="wall" aria-hidden="true"></div>
+<p id="key">
+  <span><i class="right"></i>has every fix in force</span><span><i class="ready"></i>sleeps, and gets them as it wakes</span>
+  <span><i class="not"></i>not yet</span><span><i class="hurt"></i>hurt</span><span><i class="beyond"></i>left alone</span>
+</p>
+<main id="kernels"></main>
+<section id="tried" hidden><h2>Rehearsals</h2><table><tbody></tbody></table></section>
+<script>
+const $ = id => document.getElementById(id);
+const el = (name, attributes = {}, ...inside) => {
+  const svg = ["svg", "rect", "line", "title"].includes(name);
+  const made = svg ? document.createElementNS("http://www.w3.org/2000/svg", name) : document.createElement(name);
+  for (const [key, value] of Object.entries(attributes)) made.setAttribute(key, value);
+  made.append(...inside);
+  return made;
+};
+const count = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const time = ns => ns < 1e6 ? `${Math.round(ns / 1e3)} µs` : `${(ns / 1e6).toFixed(1)} ms`;
+const short = id => id.slice(0, 12);
+
+function says(board, machines) {
+  const of = standing => machines.filter(machine => machine.standing === standing).length;
+  const [right, ready, not, hurt] = ["right", "ready", "not", "hurt"].map(of);
+  if (!board.fixes.length) return "No fix is wanted.";
+  if (board.halted) return `Stopped: ${board.halted}.`;
+  if (hurt) return `${count(hurt, "machine is", "machines are")} hurt.`;
+  if (not) return board.rolling ? `${right + ready} of ${count(machines.length, "machine")} done.` : `${count(not, "machine is", "machines are")} not as wanted.`;
+  if (ready) return `${count(right, "machine is", "machines are")} fixed, and ${ready} will be on waking.`;
+  return machines.length === 1 ? "The one machine is fixed." : `All ${machines.length} machines are fixed.`;
+}
+
+function map(fixes) {
+  const { text, text_size } = fixes[0], size = Number(text_size);
+  const strip = el("svg", { class: "map", viewBox: "0 0 1000 44", preserveAspectRatio: "none", role: "img" }, el("rect", { width: 1000, height: 44 }));
+  const functions = fixes.flatMap(fix => fix.functions);
+  strip.append(el("title", {}, `The kernel's code from start to end, and in it the ${count(functions.length, "function")} that the fixes replace`));
+  for (const one of functions) {
+    const at = Number(BigInt(one.address) - BigInt(text)) / size * 1000;
+    strip.append(el("line", { x1: at, x2: at, y1: 0, y2: 44 }));
+  }
+  return strip;
+}
+
+function about(fix) {
+  const why = fix.commits.map(commit => el("p", commit.needed ? { class: "needed" } : {}, el("code", {}, short(commit.id)), ` ${commit.title}${commit.needed ? " (needed for it)" : ""}`));
+  const names = fix.functions.map(one => one.name).join(", ");
+  return el("div", { class: "fix" }, el("div", {}, el("b", {}, fix.name), el("br"), el("code", { class: "soft" }, fix.id)),
+    el("div", {}, ...why, el("p", { class: "soft" }, el("code", {}, names))));
+}
+
+const order = ["hurt", "not", "beyond", "ready", "right"];
+const head = () => el("tr", {}, el("th", { colspan: 2 }, "machine"), el("th", { class: "wide" }), el("th"), el("th"), el("th", {}, "stood still for"));
+function row([id, machine]) {
+  return el("tr", {}, el("td", {}, el("i", { class: machine.standing })), el("td", {}, machine.name || "–"), el("td", { class: "wide" }, el("code", { class: "soft" }, id)),
+    el("td", {}, machine.phase), el("td", { class: "why" }, machine.why),
+    el("td", { class: "number" }, machine.stopped_ns ? time(machine.stopped_ns) : ""));
+}
+
+function show(board) {
+  const machines = Object.entries(board.machines);
+  $("says").textContent = says(board, machines.map(([, machine]) => machine));
+  $("word").textContent = board.trouble ?? board.cluster ?? (board.halted ? "Nothing more is changed until the directory is." : board.rolling ? "Rolling out." : "");
+  $("wall").replaceChildren(...machines.map(([id, machine]) => el("i", { class: machine.standing, title: `${machine.name} ${id}` })));
+  const kernels = new Map();
+  for (const fix of board.fixes) {
+    if (!kernels.has(fix.kernel.build_id)) kernels.set(fix.kernel.build_id, { release: fix.kernel.release, fixes: [], machines: [] });
+    kernels.get(fix.kernel.build_id).fixes.push(fix);
+  }
+  for (const one of machines) {
+    const kernel = one[1].kernel ?? "";
+    if (!kernels.has(kernel)) kernels.set(kernel, { fixes: [], machines: [] });
+    kernels.get(kernel).machines.push(one);
+  }
+  $("kernels").replaceChildren(...[...kernels].map(([build, { release, fixes, machines }]) => {
+    machines.sort(([, a], [, b]) => order.indexOf(a.standing) - order.indexOf(b.standing) || a.name.localeCompare(b.name));
+    const title = el("h2", {}, release ? `Linux ${release}` : build ? "A kernel that no fix was made for" : "Not asked yet which kernel", el("code", {}, short(build)));
+    const maps = fixes.length ? [map(fixes), el("p", { class: "ends" }, el("code", {}, "_text"), el("code", {}, "_etext"))] : [];
+    return el("section", {}, title, ...maps, ...fixes.map(about), el("table", {}, el("thead", {}, head()), el("tbody", {}, ...machines.map(row))));
+  }));
+  $("tried").hidden = !board.rehearsals.length;
+  $("tried").querySelector("tbody").replaceChildren(...board.rehearsals.map(one => el("tr", {}, el("td", {}, el("i", { class: one.well ? "right" : "hurt" })),
+    el("td", {}, "on a copy of ", el("code", {}, one.of)), el("td", {}, el("code", { class: "soft" }, short(one.kernel))), el("td", { class: "why" }, one.well ? "" : one.how),
+    el("td", { class: "number" }, `${(one.took_ms / 1e3).toFixed(1)} s`), el("td", { class: "number soft" }, new Date(one.at * 1e3).toLocaleTimeString()))));
+}
+
+const changes = new EventSource("/changes");
+changes.onmessage = message => show(JSON.parse(message.data));
+changes.onerror = () => { $("word").textContent = "hotfix does not answer. This is how things stood last."; };
+</script>
+</html>

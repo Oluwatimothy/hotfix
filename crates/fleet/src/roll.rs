@@ -1,17 +1,24 @@
-//! Changing a whole fleet: a few machines first, then more and more of them, and no more at the first sign of harm.
+//! Changing a whole fleet: a copy of one machine first, then a few machines, then more and more of them, and no more at
+//! the first sign of harm.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use virtax::{Machine, Phase};
 
-use crate::machine::hurt;
-use crate::{Fleet, Go, Seen, Standing, Wanted, agent};
+use crate::copy::is_copy;
+use crate::machine::{KERNEL, hurt};
+use crate::{Fleet, Go, Rehearsed, Seen, Standing, Wanted, agent};
 
 const FIRST: usize = 1;
 const GROWS: usize = 4;
+/// Machines of one kernel that are asked for a copy, before it is given up to have one.
+const ASKED_FOR_A_COPY: usize = 3;
 /// Machines that are told at the same time.
 const AT_ONCE: usize = 64;
 
@@ -23,7 +30,7 @@ pub struct Rolled {
     pub not: usize,
     pub hurt: usize,
     pub beyond: usize,
-    /// Machines that were left as they were, because of the hurt ones.
+    /// Machines that were left as they were, because of a hurt one or because the rehearsal did not go well.
     pub spared: usize,
 }
 
@@ -39,6 +46,69 @@ impl Rolled {
     }
 }
 
+/// Something to tell whoever waits for a rollout.
+#[derive(Clone, Debug)]
+pub enum Said {
+    Rehearsed(Rehearsed),
+    Seen(Box<Seen>),
+    /// A machine that was to change, and was left as it was found.
+    Spared(Box<Seen>),
+}
+
+/// A word that ends a rollout before its next step, whoever gives it. Each clone is the same one.
+#[derive(Clone, Debug, Default)]
+pub struct Halt(Arc<AtomicBool>);
+
+impl Halt {
+    pub fn call(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_called(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl PartialEq for Halt {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Which kernels have been seen to do well with which fixes, on a copy of a machine.
+#[derive(Clone, Debug, Default)]
+pub struct Tried(Arc<Mutex<BTreeSet<(String, String)>>>);
+
+impl Tried {
+    #[must_use]
+    pub fn has(&self, kernel: &str, wanted: &Wanted) -> bool {
+        /* To take fixes away again is part of every rehearsal. */
+        wanted.for_kernel(Some(kernel)).next().is_none() || self.lock().contains(&(kernel.to_owned(), wanted.mark(kernel)))
+    }
+
+    fn add(&self, kernel: &str, wanted: &Wanted) {
+        self.lock().insert((kernel.to_owned(), wanted.mark(kernel)));
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeSet<(String, String)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// How a rollout is to go.
+#[derive(Clone, Debug)]
+pub struct Manner {
+    /// Called at the first sign of harm, and heeded before each step.
+    pub halt: Halt,
+    /// How far to go with machines that sleep.
+    pub go: Go,
+    /// How long the machines of one wave run on before the next is told.
+    pub soak: Duration,
+    /// What needs no rehearsal any more; none when nothing is to be rehearsed.
+    pub tried: Option<Tried>,
+}
+
 /// How `count` machines are gone through: how many at each step.
 fn waves(count: usize) -> Vec<usize> {
     let (mut left, mut wave, mut waves) = (count, FIRST, Vec::new());
@@ -50,18 +120,26 @@ fn waves(count: usize) -> Vec<usize> {
     waves
 }
 
+/// The kernel a machine was found to have, or said to have before it slept.
+pub(crate) fn kernel(seen: &Seen) -> Option<&str> {
+    let asked = seen.report.as_ref().map(|report| &report.build_id);
+    asked.or_else(|| seen.machine.labels.get(KERNEL)).map(String::as_str)
+}
+
 impl Fleet {
-    /// Every machine of the cluster.
+    /// Every machine of the cluster, but for the copies that a rehearsal has running.
     ///
     /// # Errors
     ///
     /// When the cluster does not answer.
     pub async fn machines(&self) -> Result<Vec<Machine>> {
-        Ok(self.client.machines().list().await?)
+        let mut machines = self.client.machines().list().await?;
+        machines.retain(|machine| !is_copy(machine));
+        Ok(machines)
     }
 
     /// Sees to many machines at a time, and says how each stands as soon as it is known.
-    pub async fn see_all(&self, machines: Vec<Machine>, wanted: &Wanted, go: Go, says: &mpsc::Sender<Seen>) -> Vec<Seen> {
+    pub async fn see_all(&self, machines: Vec<Machine>, wanted: &Wanted, go: Go, says: Option<&mpsc::Sender<Said>>) -> Vec<Seen> {
         let (mut left, mut at_work, mut all) = (machines.into_iter(), JoinSet::new(), Vec::new());
         loop {
             while at_work.len() < AT_ONCE
@@ -72,7 +150,9 @@ impl Fleet {
             }
             match at_work.join_next().await {
                 Some(Ok(seen)) => {
-                    let _ = says.send(seen.clone()).await;
+                    if let Some(says) = says {
+                        let _ = says.send(Said::Seen(Box::new(seen.clone()))).await;
+                    }
                     all.push(seen);
                 }
                 Some(Err(_)) => {}
@@ -81,42 +161,126 @@ impl Fleet {
         }
     }
 
-    /// Gets every machine to what is wanted. Machines that run go first, in waves that grow; each is looked at again
-    /// once it has run on for `soak`, and the next wave goes only if the kernels of all before it are well. Those that
-    /// sleep are told last: they run nothing until they wake. `go` says how far to go with those.
+    /// Gets machines to what is wanted. First every one of them is only asked how it stands. For each kernel among
+    /// those that are to change, a copy of one machine goes through it all, and if that does not go well, no machine is
+    /// touched. Then those that run are changed in waves that grow; each is looked at again once it has run on, and the
+    /// next wave goes only if the kernels of all before it are well. Those that sleep come last: they run nothing until
+    /// they wake.
     ///
     /// # Errors
     ///
-    /// When the cluster does not answer.
-    pub async fn roll(&self, wanted: &Wanted, go: Go, soak: Duration, says: &mpsc::Sender<Seen>) -> Result<Rolled> {
-        let (awake, asleep): (Vec<_>, Vec<_>) =
-            self.machines().await?.into_iter().partition(|machine| machine.phase == Phase::Running);
+    /// When the cluster does not answer, or a copy cannot be made.
+    pub async fn roll(&self, machines: Vec<Machine>, wanted: &Wanted, how: &Manner, says: &mpsc::Sender<Said>) -> Result<Rolled> {
         let mut rolled = Rolled::default();
+        let (awake, asleep) = machines.into_iter().partition::<Vec<_>, _>(|machine| machine.phase == Phase::Running);
+        let (awake, asleep) = tokio::join!(self.see_all(awake, wanted, Go::Meet, None), self.see_all(asleep, wanted, Go::Look, None));
+        let mut to_change = |seen: Vec<Seen>| {
+            let (done, left) = seen.into_iter().partition::<Vec<_>, _>(|seen| !matches!(seen.standing, Standing::Not(_)));
+            done.iter().for_each(|seen| rolled.count(&seen.standing));
+            (done, left)
+        };
+        let ((done, awake), (also_done, asleep)) = (to_change(awake), to_change(asleep));
+        for seen in done.into_iter().chain(also_done) {
+            let _ = says.send(Said::Seen(Box::new(seen))).await;
+        }
+
+        if let Some(tried) = &how.tried
+            && rolled.hurt == 0
+            && !self.rehearse_for(awake.iter().chain(&asleep), wanted, how, tried, says).await?
+        {
+            how.halt.call();
+        }
+
         let mut left = awake.into_iter();
         for wave in waves(left.len()) {
-            let mut seen = self.see_all(left.by_ref().take(wave).collect(), wanted, Go::Tell, says).await;
-            if seen.iter().any(|seen| seen.told) {
-                tokio::time::sleep(soak).await;
-                self.look_again(&mut seen, says).await;
+            if rolled.hurt > 0 {
+                how.halt.call();
+            }
+            if how.halt.is_called() {
+                break;
+            }
+            let machines = left.by_ref().take(wave).map(|seen| seen.machine).collect();
+            let mut seen = self.see_all(machines, wanted, Go::Tell, Some(says)).await;
+            if left.len() > 0 && seen.iter().any(|seen| seen.told) {
+                tokio::time::sleep(how.soak).await;
+                self.look_again(&mut seen).await;
+                for hurt in seen.iter().filter(|seen| matches!(seen.standing, Standing::Hurt(_))) {
+                    let _ = says.send(Said::Seen(Box::new(hurt.clone()))).await;
+                }
             }
             seen.iter().for_each(|seen| rolled.count(&seen.standing));
-            if rolled.hurt > 0 {
-                rolled.spared = left.len() + asleep.len();
-                return Ok(rolled);
-            }
         }
-        let seen = self.see_all(asleep, wanted, go, says).await;
+        if rolled.hurt > 0 {
+            how.halt.call();
+        }
+        if how.halt.is_called() {
+            for seen in left.chain(asleep) {
+                rolled.spared += 1;
+                let _ = says.send(Said::Spared(Box::new(seen))).await;
+            }
+            return Ok(rolled);
+        }
+        let asleep = asleep.into_iter().map(|seen| seen.machine).collect();
+        let seen = self.see_all(asleep, wanted, how.go, Some(says)).await;
         seen.iter().for_each(|seen| rolled.count(&seen.standing));
         Ok(rolled)
     }
 
+    /// Rehearses on a copy of one machine of each kernel that has not been tried yet, all at once. Whether all went well.
+    async fn rehearse_for(
+        &self,
+        seen: impl Iterator<Item = &Seen>,
+        wanted: &Wanted,
+        how: &Manner,
+        tried: &Tried,
+        says: &mpsc::Sender<Said>,
+    ) -> Result<bool> {
+        /* One that never answered may have any kernel. The copy tells, and waking such machines goes by the copy of one. */
+        let mut of_each = BTreeMap::<_, Vec<_>>::new();
+        for seen in seen {
+            let kernel = kernel(seen);
+            let goes = kernel.is_some() || how.go == Go::Wake;
+            if goes && kernel.is_none_or(|kernel| !tried.has(kernel, wanted)) {
+                of_each.entry(kernel).or_default().push(seen.machine.clone());
+            }
+        }
+        let mut at_work = JoinSet::new();
+        for machines in of_each.into_values() {
+            let (fleet, wanted, soak) = (self.clone(), wanted.clone(), how.soak);
+            at_work.spawn(async move { fleet.rehearse_on_one_of(&machines, &wanted, soak).await });
+        }
+        let mut well = true;
+        while let Some(done) = at_work.join_next().await {
+            let rehearsed = done??;
+            if rehearsed.went_well() {
+                tried.add(&rehearsed.kernel, wanted);
+            } else {
+                well = false;
+            }
+            let _ = says.send(Said::Rehearsed(rehearsed)).await;
+        }
+        Ok(well)
+    }
+
+    /// Any machine of a kernel will do. One may be on its way to sleep or gone by now, and then another is asked.
+    async fn rehearse_on_one_of(&self, machines: &[Machine], wanted: &Wanted, soak: Duration) -> Result<Rehearsed> {
+        let mut machines = machines.iter().take(ASKED_FOR_A_COPY).peekable();
+        while let Some(machine) = machines.next() {
+            match self.rehearse(machine, wanted, soak).await {
+                Err(_) if machines.peek().is_some() => {}
+                done => return done,
+            }
+        }
+        bail!("there is no machine to rehearse on")
+    }
+
     /// Whether the machines that were changed are still well.
-    async fn look_again(&self, seen: &mut [Seen], says: &mpsc::Sender<Seen>) {
+    pub(crate) async fn look_again(&self, seen: &mut [Seen]) {
         for seen in seen.iter_mut().filter(|seen| seen.told && seen.standing == Standing::Right) {
             let Some(before) = seen.report.as_ref().map(|report| report.tainted) else { continue };
             let handle = self.client.machine(&seen.machine.id);
-            let why = match agent::look(&handle, &self.service).await {
-                Ok(report) => hurt(before, report.tainted).map(ToOwned::to_owned),
+            let why = match agent::look(&handle, &self.service, agent::STILL_THERE_WITHIN).await {
+                Ok(report) => hurt(before, report.tainted).map(|what| format!("{what} since the change")),
                 /* It may have been put to sleep since, which is no harm. */
                 Err(error) => match handle.get().await {
                     Ok(machine) if machine.phase == Phase::Running => Some(format!("it no longer answers: {error:#}")),
@@ -125,7 +289,6 @@ impl Fleet {
             };
             if let Some(why) = why {
                 seen.standing = Standing::Hurt(why);
-                let _ = says.send(seen.clone()).await;
             }
         }
     }
@@ -141,5 +304,21 @@ mod tests {
         assert_eq!(waves(3), [1, 2]);
         assert_eq!(waves(100), [1, 4, 16, 64, 15]);
         assert_eq!(waves(5000).iter().sum::<usize>(), 5000);
+    }
+
+    #[test]
+    fn a_halt_is_one_word_and_not_that_of_another() {
+        let (halt, other) = (Halt::default(), Halt::default());
+        halt.clone().call();
+        assert!(halt.is_called() && !other.is_called());
+        assert!(halt == halt.clone() && halt != other);
+    }
+
+    #[test]
+    fn a_rehearsal_is_for_one_kernel_and_one_set_of_fixes() {
+        let (tried, nothing) = (Tried::default(), Wanted::default());
+        assert!(tried.has("aa", &nothing), "to have nothing of ours needs no rehearsal");
+        tried.add("aa", &nothing);
+        assert!(tried.has("aa", &nothing));
     }
 }

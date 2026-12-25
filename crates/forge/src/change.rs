@@ -247,7 +247,7 @@ pub fn compare(unit: &Unit, before: Object, after: Object) -> Result<Option<Chan
             replaced.push(Replaced { before: was, after: function, before_cold: was_cold });
         }
     }
-    if replaced.is_empty() {
+    if replaced.is_empty() && brought.is_empty() {
         return Ok(None);
     }
     Ok(Some(Change { unit: unit.clone(), before, after, replaced, new: brought, data }))
@@ -399,7 +399,9 @@ impl Change {
             for reloc in &other.relocs {
                 let (Ok(place), offset) = self.after.aim(reloc, None)? else { continue };
                 let about = self.after.thing_meant(place, offset);
-                if about == Some(function) && self.after.thing_at(index, reloc.at).is_none() {
+                /* Whoever has the address of a function that there was goes on having the old one, which leads here. */
+                let address = u64::try_from(offset).ok() == Some(symbol.offset) && !self.new.contains(&function);
+                if about == Some(function) && !address && self.after.thing_at(index, reloc.at).is_none() {
                     refuse!(Unknown, "{} says something of {name} that the forge does not know", other.name);
                 }
             }

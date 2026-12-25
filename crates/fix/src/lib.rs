@@ -85,6 +85,8 @@ pub struct Manifest {
     pub kernel: Kernel,
     /// Where the kernel's text begins as it was linked. Where it begins in a running one tells how far that one moved.
     pub text: u64,
+    /// How many bytes of it there are.
+    pub text_size: u64,
     pub commits: Vec<Commit>,
     pub functions: Vec<Function>,
     pub engine: Module,

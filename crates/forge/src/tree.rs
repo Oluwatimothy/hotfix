@@ -216,14 +216,13 @@ fn clean(file: &str) -> String {
 
 /// The files a patch changes.
 pub fn files_in(patch: &str) -> Vec<String> {
-    let mut files = patch
-        .lines()
-        .filter_map(|line| line.strip_prefix("diff --git a/")?.split_once(" b/"))
-        .map(|(file, _)| file.to_owned())
-        .collect::<Vec<_>>();
-    files.sort();
-    files.dedup();
-    files
+    let lines = patch.lines().collect::<Vec<_>>();
+    let by_git = lines.iter().filter_map(|line| line.strip_prefix("diff --git a/")?.split_once(" b/")).map(|(file, _)| file);
+    /* A plain patch says it in two lines, of which one may also be a line that is taken away. */
+    let plain = lines.windows(2).filter(|two| two[0].starts_with("--- ") && two[1].starts_with("+++ ")).flat_map(|two| {
+        [two[0].strip_prefix("--- a/"), two[1].strip_prefix("+++ b/")].into_iter().flatten().filter_map(|name| name.split('\t').next())
+    });
+    by_git.chain(plain).map(ToOwned::to_owned).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 /// After each change that `diff -U0` shows: the line that is next in the new file, and the number it had in the old one.

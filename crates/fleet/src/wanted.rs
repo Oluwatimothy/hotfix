@@ -64,6 +64,11 @@ impl Wanted {
         Ok(Self(fixes))
     }
 
+    /// What each fix says of itself.
+    pub fn manifests(&self) -> impl Iterator<Item = Arc<Manifest>> {
+        self.0.iter().map(|one| Arc::clone(&one.manifest))
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -116,6 +121,7 @@ mod tests {
             name: name.into(),
             kernel: Kernel { release: "6".into(), build_id: build_id.into() },
             text: 0,
+            text_size: 0,
             commits: Vec::new(),
             functions: vec![function],
             engine: module.clone(),

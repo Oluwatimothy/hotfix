@@ -1,11 +1,12 @@
 //! One machine: how it stands against what is wanted, and getting it there.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use hotfix_agent::Config;
-use hotfix_agent::proto::{Order, Report};
+use hotfix_agent::proto::{Order, Probe, Report};
 use virtax::{Kind, Machine, Phase, UsesService};
 
 use crate::{Fleet, Wanted, agent};
@@ -15,14 +16,22 @@ use crate::{Fleet, Wanted, agent};
 pub const KERNEL: &str = "hotfix.kernel";
 pub const FIXES: &str = "hotfix.fixes";
 
-/// The kernel's flags for having survived a fault, and for having warned of something that should not be.
-const HURT: u64 = 1 << 7 | 1 << 9;
+/// The kernel's flags for what should never be: a page that is not as it was left, a fault survived, a warning, and a
+/// processor that did not get away.
+const HURT: [(u32, &str); 4] = [
+    (5, "its kernel found a bad page"),
+    (7, "its kernel survived a fault"),
+    (9, "its kernel warned of something"),
+    (14, "a processor of its kernel hung"),
+];
 
 /// How far to go with a machine that is not as it is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Go {
     /// Only say so.
     Look,
+    /// Give it the agent if it runs without, so that it can say which kernel it has. That changes nothing in the kernel.
+    Meet,
     /// Tell it, awake or asleep.
     Tell,
     /// If it sleeps, wake it, tell it, and put it back to sleep.
@@ -41,6 +50,18 @@ pub enum Standing {
     Hurt(String),
     /// Nothing can be done for it: why.
     Beyond(String),
+}
+
+impl fmt::Display for Standing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Right => f.write_str("as wanted"),
+            Self::Ready => f.write_str("as wanted once it wakes"),
+            Self::Not(why) => write!(f, "not as wanted: {why}"),
+            Self::Hurt(why) => write!(f, "hurt: {why}"),
+            Self::Beyond(why) => write!(f, "left alone: {why}"),
+        }
+    }
 }
 
 /// A machine as it was found, or left.
@@ -62,6 +83,11 @@ pub fn number(after: u64) -> u64 {
     u64::try_from(now.as_millis()).unwrap_or(u64::MAX).max(after + 1)
 }
 
+/// A fix that is in force, and whose own test says that the fault is there all the same.
+fn unfixed(report: &Report) -> Option<&str> {
+    report.fixes.iter().find(|fix| fix.in_force && fix.probe() == Probe::Vulnerable).map(|fix| fix.id.as_str())
+}
+
 /// Whether the machine has what is wanted of its kernel in force, and no more of ours.
 fn is_right(report: &Report, wanted: &Wanted) -> bool {
     let ids = wanted.for_kernel(Some(&report.build_id)).map(|one| one.manifest.id.as_str()).collect::<BTreeSet<_>>();
@@ -70,14 +96,11 @@ fn is_right(report: &Report, wanted: &Wanted) -> bool {
     report.trouble.is_empty() && there == ids && told == ids
 }
 
-/// The kinds of trouble the kernel has reported since `before`.
+/// What the kernel has reported since `before` that should never be.
 #[must_use]
 pub fn hurt(before: u64, after: u64) -> Option<&'static str> {
-    match after & !before & HURT {
-        0 => None,
-        new if new & 1 << 7 != 0 => Some("its kernel survived a fault since the change"),
-        _ => Some("its kernel has warned of something since the change"),
-    }
+    let new = after & !before;
+    HURT.iter().find(|(bit, _)| new >> bit & 1 == 1).map(|(_, what)| *what)
 }
 
 impl Fleet {
@@ -133,15 +156,17 @@ impl Fleet {
             return Ok(Standing::Right);
         }
         let plain = Config { trust: self.trust.clone(), order: None };
+        let had_it = config.is_some() && seen.machine.labels.contains_key(KERNEL);
         if config.as_ref().is_none_or(|config| config.trust != self.trust) {
-            if !tell {
+            if go < Go::Meet {
                 return Ok(Standing::Not("it does not have the agent".into()));
             }
             seen.machine = self.give(&seen.machine, &plain).await?;
             seen.told = true;
         }
         let handle = self.client.machine(&seen.machine.id);
-        let mut report = agent::look(&handle, &self.service).await?;
+        let patience = if had_it { agent::STILL_THERE_WITHIN } else { agent::STARTS_WITHIN };
+        let mut report = agent::look(&handle, &self.service, patience).await?;
         let before = report.tainted;
         if !is_right(&report, wanted) && tell {
             let has = |id: &str| report.fixes.iter().any(|fix| fix.id == id && !fix.name.is_empty());
@@ -151,15 +176,18 @@ impl Fleet {
         }
         seen.not_made = wanted.not_made_for(&report.build_id);
         let standing = if let Some(why) = hurt(before, report.tainted) {
-            Standing::Hurt(why.into())
+            Standing::Hurt(format!("{why} since the change"))
         } else if is_right(&report, wanted) {
-            Standing::Right
+            /* Only of what is wanted: one that does not do what it should can still be taken away. */
+            unfixed(&report).map_or(Standing::Right, |id| {
+                Standing::Hurt(format!("{id} is in force, but its own test finds the fault still there"))
+            })
         } else if report.trouble.is_empty() {
             Standing::Not("it has not been told of this".into())
         } else {
             Standing::Not(report.trouble.clone())
         };
-        if standing == Standing::Right && tell {
+        if standing == Standing::Right && go >= Go::Meet {
             self.note(seen, &report, wanted).await?;
             /* The order that it was given in its sleep has done its work. */
             if self.config(&seen.machine).is_some_and(|config| config.order.is_some()) {
@@ -243,6 +271,8 @@ impl Fleet {
 
 #[cfg(test)]
 mod tests {
+    use hotfix_agent::proto::Fix;
+
     use super::*;
 
     #[test]
@@ -251,6 +281,15 @@ mod tests {
         assert_eq!(hurt(1 << 9, 1 << 9 | 1 << 12), None, "it had warned before");
         assert!(hurt(1 << 9, 1 << 9 | 1 << 7).is_some_and(|why| why.contains("fault")));
         assert!(hurt(0, 1 << 9).is_some_and(|why| why.contains("warned")));
+    }
+
+    #[test]
+    fn a_kernel_that_fails_the_test_of_a_fix_does_not_have_it() {
+        let fix = |probe: Probe| Fix { id: "hf_1".into(), wanted: true, in_force: true, probe: probe.into(), ..Fix::default() };
+        let report = |probe: Probe| Report { fixes: vec![fix(probe)], ..Report::default() };
+        assert_eq!(unfixed(&report(Probe::Fixed)), None);
+        assert_eq!(unfixed(&report(Probe::None)), None);
+        assert_eq!(unfixed(&report(Probe::Vulnerable)), Some("hf_1"));
     }
 
     #[test]

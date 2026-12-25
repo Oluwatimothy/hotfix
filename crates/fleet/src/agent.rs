@@ -10,7 +10,11 @@ use tokio_stream::StreamExt;
 use virtax::MachineHandle;
 
 /// How long a machine that has just been given the agent may take to have it running.
-const STARTS_WITHIN: Duration = Duration::from_secs(20);
+pub const STARTS_WITHIN: Duration = Duration::from_secs(20);
+/// How long one that had it running may take to answer again: its processors may be busy.
+pub const STILL_THERE_WITHIN: Duration = Duration::from_secs(3);
+/// The longest that the agent takes over anything it is asked, unless its kernel is no longer well.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
 const KNOCK: Duration = Duration::from_millis(20);
 
 async fn call<Answer: Message + Default>(
@@ -28,14 +32,19 @@ async fn call<Answer: Message + Default>(
     Ok(Answer::decode(&*bytes).unwrap_or_default())
 }
 
+/// What `answer` comes to, unless it does not come: a kernel that is not well may let a call wait for ever.
+async fn in_time<Answer>(answer: impl Future<Output = Result<Answer, virtax::Error>>) -> Result<Result<Answer, virtax::Error>> {
+    tokio::time::timeout(ANSWERS_WITHIN, answer).await.with_context(|| format!("the agent has not answered for {ANSWERS_WITHIN:?}"))
+}
+
 /// How things are in the machine. Its agent may still be starting.
-pub async fn look(machine: &MachineHandle, service: &str) -> Result<Report> {
+pub async fn look(machine: &MachineHandle, service: &str, patience: Duration) -> Result<Report> {
     let begun = Instant::now();
     loop {
-        match call::<Report>(machine, service, "Look", &LookRequest {}).await {
+        match in_time(call::<Report>(machine, service, "Look", &LookRequest {})).await? {
             Ok(report) if !report.build_id.is_empty() => return Ok(report),
             Ok(_) => anyhow::bail!("the agent does not say which kernel it is on"),
-            Err(error) if begun.elapsed() > STARTS_WITHIN => return Err(error).context("the agent does not answer"),
+            Err(error) if begun.elapsed() > patience => return Err(error).context("the agent does not answer"),
             /* Not there yet, or the machine is not: which of the two, the next look at the machine tells. */
             Err(virtax::Error::Unavailable(_) | virtax::Error::Missing(_) | virtax::Error::Transport(_)) => {
                 tokio::time::sleep(KNOCK).await;
@@ -47,5 +56,5 @@ pub async fn look(machine: &MachineHandle, service: &str) -> Result<Report> {
 
 /// Has the machine carry out an order.
 pub async fn settle(machine: &MachineHandle, service: &str, order: &Order) -> Result<Report> {
-    Ok(call(machine, service, "Settle", order).await?)
+    Ok(in_time(call(machine, service, "Settle", order)).await??)
 }
