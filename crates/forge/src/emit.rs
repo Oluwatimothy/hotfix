@@ -373,7 +373,7 @@ impl<'fix> Emitter<'fix> {
             return Ok((symbol, reloc.addend + i64::try_from(named.offset)?));
         }
         let (_, offset) = after.aim(reloc, code)?;
-        let Some(thing) = u64::try_from(offset).ok().and_then(|offset| after.thing_at(section, offset)) else {
+        let Some(thing) = after.thing_meant(section, offset) else {
             refuse!(Unknown, "{} is used where nothing has a name", after.sections[section].name);
         };
         let symbol = &after.symbols[thing];

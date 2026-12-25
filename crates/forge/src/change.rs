@@ -329,7 +329,7 @@ fn pair_data(old: &Side<'_>, new: &Side<'_>) -> Result<BTreeMap<usize, Fate>> {
             }
             for reloc in &section.relocs {
                 let (Ok(place), offset) = new.object.aim(reloc, None)? else { continue };
-                if u64::try_from(offset).ok().and_then(|offset| new.object.thing_at(place, offset)) != Some(thing) {
+                if new.object.thing_meant(place, offset) != Some(thing) {
                     continue;
                 }
                 let user = new.object.thing_at(index, reloc.at);
@@ -395,7 +395,7 @@ impl Change {
             }
             for reloc in &other.relocs {
                 let (Ok(place), offset) = self.after.aim(reloc, None)? else { continue };
-                let about = u64::try_from(offset).ok().and_then(|offset| self.after.thing_at(place, offset));
+                let about = self.after.thing_meant(place, offset);
                 if about == Some(function) && self.after.thing_at(index, reloc.at).is_none() {
                     refuse!(Unknown, "{} says something of {name} that the forge does not know", other.name);
                 }

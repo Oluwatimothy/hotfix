@@ -151,7 +151,9 @@ fn agree(kernel: &Kernel, object: &Object, tables: &Tables, function: usize, the
     let code = object.code(function);
     loop {
         let Some((a, a_at)) = our else { break };
-        if keys.contains(&a.ip()) && !their.as_ref().is_some_and(|(b, _)| alike(&a, b)) {
+        /* Its jump is there if the kernel's own list of them has it. The next instruction may well be another jump. */
+        let on = |b: &Instruction| kernel.rewritten(b.ip(), b.ip() + 1).next().is_some() && alike(&a, b);
+        if keys.contains(&a.ip()) && !their.as_ref().is_some_and(|(b, _)| on(b)) {
             paired.insert(a.ip(), their.as_ref().map_or(end, |(b, _)| b.ip()));
             our = ours.next();
             continue;
@@ -159,7 +161,7 @@ fn agree(kernel: &Kernel, object: &Object, tables: &Tables, function: usize, the
         let part = |what: &str| Ok(Err(format!("they part at {:#x}, {what}", a.ip() - symbol.offset)));
         let Some((b, b_at)) = their else { return part("where the running one ends") };
         if !alike(&a, &b) {
-            return part("which is another instruction");
+            return part(&format!("where the one has {:?} and the other {:?}", a.mnemonic(), b.mnemonic()));
         }
         paired.insert(a.ip(), b.ip());
 
@@ -195,9 +197,8 @@ fn agree(kernel: &Kernel, object: &Object, tables: &Tables, function: usize, the
                         }
                         None
                     }
-                    _ => u64::try_from(offset)
-                        .ok()
-                        .and_then(|offset| object.thing_at(section, offset))
+                    _ => object
+                        .thing_meant(section, offset)
                         .map(|thing| (thing, object.symbols[thing].offset)),
                 },
             };
@@ -217,7 +218,10 @@ fn agree(kernel: &Kernel, object: &Object, tables: &Tables, function: usize, the
         if !branched && let (Some(x), Some(y)) = (branch(&a), branch(&b)) {
             inside.push((x, y));
         }
-        if !displaced && a.memory_displacement64() != b.memory_displacement64() && a.op_kinds().any(|kind| kind == OpKind::Memory) {
+        if !displaced && a.is_ip_rel_memory_operand() && b.is_ip_rel_memory_operand() {
+            /* The function's own address, which the assembler knew: how the kernel notes down where it was. */
+            inside.push((a.ip_rel_memory_address(), b.ip_rel_memory_address()));
+        } else if !displaced && a.memory_displacement64() != b.memory_displacement64() && a.op_kinds().any(|kind| kind == OpKind::Memory) {
             return part("which is about another place");
         }
         if !immediate && immediates(&a) != immediates(&b) {

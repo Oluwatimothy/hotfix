@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package hotfix.agent;
+
+// What the agent in a machine does for whoever may call the machine's guest services.
+service Agent {
+  // Takes an order, does what it says, and answers once that is done or cannot be.
+  rpc Settle(Order) returns (Report);
+  // Says how things are, read from the kernel now.
+  rpc Look(LookRequest) returns (Report);
+}
+
+// Every fix that is to be in force, and by that every one that is not.
+message Order {
+  // An order replaces those with a lower number, however it arrives.
+  uint64 number = 1;
+  // The fixes. Those made for another kernel than the machine's are not for it.
+  repeated Ordered fixes = 2;
+  // The files of fixes the machine may not have yet.
+  repeated bytes files = 3;
+  // How long to try for, in milliseconds, before a task inside a function that is to change is taken to stay there.
+  uint32 wait = 4;
+}
+
+message Ordered {
+  string id = 1;
+  // The kernel it was made for.
+  string build_id = 2;
+}
+
+message LookRequest {}
+
+message Report {
+  string release = 1;
+  string build_id = 2;
+  // The number of the order the machine has.
+  uint64 order = 3;
+  repeated Fix fixes = 4;
+  // The ids of fixes that are for this machine, but whose files it does not have. Until it has them all it changes
+  // nothing, as one of them may take over from a fix that is in force.
+  repeated string lacks = 5;
+  // Why the order is not carried out, when it is not.
+  string trouble = 6;
+  Move last = 7;
+  // The id of this boot of the kernel, which a hibernation leaves as it was.
+  string boot = 8;
+}
+
+message Fix {
+  string id = 1;
+  string name = 2;
+  bool wanted = 3;
+  // Whether the kernel's text sends every function the fix replaces to its new version.
+  bool in_force = 4;
+  Probe probe = 5;
+}
+
+// What the fix's own test said.
+enum Probe {
+  NONE = 0;
+  FIXED = 1;
+  VULNERABLE = 2;
+  // It could not tell.
+  UNKNOWN = 3;
+}
+
+// What the engine did last.
+message Move {
+  int32 result = 1;
+  uint64 stopped_ns = 2;
+  uint32 tasks = 3;
+  uint32 walked = 4;
+  uint32 tries = 5;
+  uint32 kept = 6;
+  uint64 kept_ns = 7;
+  repeated string inside = 8;
+}

@@ -10,6 +10,7 @@
 
 mod change;
 mod emit;
+mod history;
 mod kernel;
 mod layout;
 mod module;
@@ -21,10 +22,12 @@ mod tree;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use hotfix_fix::{Commit, Fix, Function, Manifest, Module, part_of};
 
+pub use history::History;
 pub use kernel::Kernel;
 pub use refusal::Refusal;
 pub use tree::{Tree, files_in};
@@ -47,6 +50,8 @@ pub struct Forge {
     tree: Tree,
     /// The kernel's files as this compiler makes them, kept from one fix to the next.
     before: PathBuf,
+    /// Held while any of them are made.
+    making: Mutex<()>,
     engine: Module,
     engine_code: Vec<u8>,
 }
@@ -68,7 +73,7 @@ impl Forge {
         let before = tree.built.parent().context("the tree is at the root")?.join("before");
         fs::create_dir_all(&before)?;
         let (engine, engine_code) = module::engine(&tree, &kernel)?;
-        Ok(Self { kernel, tree, before, engine, engine_code })
+        Ok(Self { kernel, tree, before, making: Mutex::new(()), engine, engine_code })
     }
 
     /// Makes a fix named `name` of `patches`, which are made in their order.
@@ -119,11 +124,49 @@ impl Forge {
         format!("hf_{}", &part_of(from.join("\0").as_bytes()).sha256[..16])
     }
 
+    /// Makes a fix of `patch` and what it cannot be made without, out of the `earlier` changes to the same files: as few
+    /// of the latest of them as it takes for it to apply and to compile.
+    ///
+    /// # Errors
+    ///
+    /// As [`Forge::forge`]. When not even all of the earlier changes will do, with why the first try did not.
+    pub fn forge_after(&self, name: &str, patch: &Patch, earlier: &[Patch], probe: Option<Vec<u8>>) -> Result<Fix> {
+        let mut why = None;
+        for from in (0..=earlier.len()).rev() {
+            let mut patches = earlier[from..].to_vec();
+            patches.iter_mut().for_each(|patch| patch.commit.needed = true);
+            patches.push(patch.clone());
+            if !self.tree.applies(&patches.iter().map(|patch| patch.text.as_str()).collect::<Vec<_>>())? {
+                continue;
+            }
+            match self.forge(name, &patches, probe.clone()) {
+                Err(error) if matches!(error.downcast_ref(), Some(Refusal::DoesNotCompile(_))) => {
+                    why.get_or_insert(error);
+                }
+                done => return done,
+            }
+        }
+        match why {
+            Some(error) => Err(error),
+            None => refuse!(DoesNotApply, "nor with the {} changes before it to the same files", earlier.len()),
+        }
+    }
+
+    /// Whether any of the files that `patch` changes goes into this kernel.
+    #[must_use]
+    pub fn concerns(&self, patch: &str) -> bool {
+        files_in(patch).iter().any(|file| !self.tree.units_of(file).is_empty())
+    }
+
     fn compile(&self, patches: &[Patch]) -> Result<Changes> {
+        if !patches.iter().any(|patch| self.concerns(&patch.text)) {
+            refuse!(NotInThisKernel);
+        }
         let mut changed = self.tree.copy()?;
         for patch in patches {
             changed.apply(&patch.text)?;
         }
+        changed.number_as_before()?;
         let mut units = BTreeSet::new();
         let mut unused = None;
         for file in changed.files() {
@@ -143,32 +186,53 @@ impl Forge {
             refuse!(NotOnlyC, "{file}");
         }
 
-        let kept = units.iter().filter(|unit| !self.kept(unit).exists()).cloned().collect::<BTreeSet<_>>();
-        if !kept.is_empty() {
-            /* Beside the kept ones, so that one which is there is whole. */
-            let made = tempfile::Builder::new().prefix(".making-").tempdir_in(&self.before)?;
-            for (unit, object) in self.tree.compile(&self.tree.built, made.path(), &kept)? {
-                fs::rename(object, self.kept(&unit))?;
-            }
-        }
         let out = changed.place.path().join("out");
         fs::create_dir(&out)?;
-        let after = self.tree.compile(&changed.path(), &out, &units)?;
-
         let mut changes = Vec::new();
-        for (unit, object) in &after {
-            let (before, after) = (fs::read(self.kept(unit))?, fs::read(object)?);
-            let parsed = (objects::Object::parse(&before)?, objects::Object::parse(&after)?);
-            let Some(change) = change::compare(unit, parsed.0, parsed.1)? else { continue };
-            if let Some(what) = layout::difference(&layout::types(&before)?, &layout::types(&after)?) {
-                refuse!(Layout, "{what}");
+        /* One file for each that was changed tells most of what there is to refuse, long before all of them would. */
+        let first = changed.files().iter().filter_map(|file| self.tree.units_of(file).into_iter().next()).collect::<BTreeSet<_>>();
+        let rest = units.difference(&first).cloned().collect();
+        for units in [first, rest] {
+            self.keep(&units)?;
+            for (unit, object) in &self.tree.compile(&changed.path(), &out, &units)? {
+                let (before, after) = (fs::read(self.kept(unit))?, fs::read(object)?);
+                fs::remove_file(object)?;
+                let parsed = (objects::Object::parse(&before)?, objects::Object::parse(&after)?);
+                let Some(change) = change::compare(unit, parsed.0, parsed.1)? else { continue };
+                if let Some(what) = layout::difference(&layout::types(&before)?, &layout::types(&after)?) {
+                    refuse!(Layout, "{what}");
+                }
+                changes.push(change);
             }
-            changes.push(change);
         }
         if changes.is_empty() {
             refuse!(NotInThisKernel);
         }
         Ok(Changes(changes))
+    }
+
+    /// Has the kernel's own version of each unit at hand, compiled the way the changed ones will be.
+    fn keep(&self, units: &BTreeSet<Unit>) -> Result<()> {
+        let _making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
+        let missing = units.iter().filter(|unit| !self.kept(unit).exists()).cloned().collect::<BTreeSet<_>>();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        /* Made beside the kept ones, so that one which is there is whole. */
+        let made = tempfile::Builder::new().prefix(".making-").tempdir_in(&self.before)?;
+        for (unit, object) in self.tree.compile(&self.tree.built, made.path(), &missing)? {
+            fs::rename(object, self.kept(&unit))?;
+        }
+        Ok(())
+    }
+
+    /// Compiles the kernel's own version of everything ahead, which the first fixes would otherwise wait for.
+    ///
+    /// # Errors
+    ///
+    /// When something of it does not compile.
+    pub fn warm(&self) -> Result<()> {
+        self.keep(&self.tree.units())
     }
 
     fn kept(&self, unit: &Unit) -> PathBuf {

@@ -108,6 +108,11 @@ impl Tree {
         self.into.get(file).cloned().unwrap_or_default()
     }
 
+    /// Everything of the kernel that is made of C.
+    pub fn units(&self) -> BTreeSet<Unit> {
+        self.commands.keys().cloned().collect()
+    }
+
     fn command(&self, unit: &Unit, to: &str) -> Result<String> {
         let command = self.commands.get(unit).with_context(|| format!("nothing says how {} was made", unit.object))?;
         let words = command.split(' ').filter(|word| !word.starts_with("-Wp,-MMD")).collect::<Vec<_>>().join(" ");
@@ -133,6 +138,9 @@ impl Tree {
 
     /// Compiles `units` from the source at `at` into `out`, and says where each object is.
     pub fn compile(&self, at: &Path, out: &Path, units: &BTreeSet<Unit>) -> Result<BTreeMap<Unit, PathBuf>> {
+        if units.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let out = out.canonicalize()?;
         let mut script = String::from("set -u\nrun() { bash -c \"$2\" 2> \"$1.said\" || touch \"$1.failed\"; }\nexport -f run\n");
         script.push_str("xargs -0 -P \"$(nproc)\" -n 2 bash -c 'run \"$@\"' _ < \"${0%/*}/list\"\n");
@@ -157,6 +165,28 @@ impl Tree {
             }
         }
         Ok(made)
+    }
+
+    /// Whether `patches` apply to the tree one after the other, found out on copies of nothing but the files they change.
+    pub fn applies(&self, patches: &[&str]) -> Result<bool> {
+        let place = tempfile::tempdir()?;
+        fs::create_dir(place.path().join("tree"))?;
+        for file in patches.iter().flat_map(|patch| files_in(patch)).collect::<BTreeSet<_>>() {
+            let (own, shared) = (place.path().join("tree").join(&file), self.built.join(&file));
+            if shared.exists() && !file.split('/').any(|part| part == "..") {
+                fs::create_dir_all(own.parent().context("a file is in no directory")?)?;
+                fs::copy(shared, own)?;
+            }
+        }
+        let mut copy = Changed { tree: self, place, applied: Vec::new() };
+        for patch in patches {
+            match copy.apply(patch) {
+                Ok(()) => {}
+                Err(error) if error.is::<crate::Refusal>() => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
     }
 
     /// A copy to change, beside the built tree so that the two can share files.
@@ -194,6 +224,49 @@ pub fn files_in(patch: &str) -> Vec<String> {
     files.sort();
     files.dedup();
     files
+}
+
+/// After each change that `diff -U0` shows: the line that is next in the new file, and the number it had in the old one.
+fn moved(diff: &str) -> Vec<(usize, usize)> {
+    let side = |text: &str| -> Option<usize> {
+        let (from, count) = text.split_once(',').unwrap_or((text, "1"));
+        let (from, count) = (from.parse::<usize>().ok()?, count.parse::<usize>().ok()?);
+        /* Where there is nothing on one side, it names the line before. */
+        Some(if count == 0 { from + 1 } else { from + count })
+    };
+    let hunks = diff.lines().filter_map(|line| line.strip_prefix("@@ -")?.split_once(" @@"));
+    hunks.filter_map(|(ranges, _)| ranges.split_once(" +")).filter_map(|(old, new)| Some((side(new)?, side(old)?))).collect()
+}
+
+/// `text` with a line that says the old number after each change, and once more before the next thing at the top level,
+/// for where the first one is inside a comment and so says nothing.
+fn numbered(text: &str, moved: &[(usize, usize)]) -> String {
+    let mut out = String::with_capacity(text.len() + 32 * moved.len());
+    let (mut moved, mut due) = (moved.iter().peekable(), None);
+    let (mut again, mut last) = (false, "");
+    for (line, number) in text.split_inclusive('\n').zip(1..) {
+        while let Some((_, old)) = moved.next_if(|(new, _)| *new == number) {
+            due = Some(*old);
+            again = false;
+        }
+        let whole = !last.trim_end().ends_with('\\');
+        let begins = last.trim().is_empty() && line.starts_with(|first: char| first.is_ascii_alphabetic());
+        if let Some(old) = &mut due {
+            if whole && (!again || begins) {
+                out.push_str(&format!("#line {old}\n"));
+                if again || begins {
+                    due = None;
+                }
+                again = true;
+            }
+            if let Some(old) = &mut due {
+                *old += 1;
+            }
+        }
+        out.push_str(line);
+        last = line;
+    }
+    out
 }
 
 impl Changed<'_> {
@@ -235,6 +308,23 @@ impl Changed<'_> {
         Ok(())
     }
 
+    /// Has the compiler give every line that was not changed the number it had before. The kernel's warnings have the
+    /// number of their line in them, so all the code below a change would else be new code too.
+    pub fn number_as_before(&self) -> Result<()> {
+        for file in self.files().iter().filter(|file| file.ends_with(".c") || file.ends_with(".h")) {
+            let (after, before) = (self.path().join(file), self.tree.built.join(file));
+            if !after.exists() || !before.exists() {
+                continue;
+            }
+            let output = run(Command::new("diff").arg("-U0").arg(&before).arg(&after))?;
+            ensure!(output.status.code() == Some(1) || output.stdout.is_empty(), "diff fails: {}", said(&output));
+            let moved = moved(&String::from_utf8_lossy(&output.stdout));
+            let text = numbered(&String::from_utf8_lossy(&fs::read(&after)?), &moved);
+            fs::write(&after, text)?;
+        }
+        Ok(())
+    }
+
     /// The files changed so far.
     pub fn files(&self) -> BTreeSet<String> {
         self.applied.iter().cloned().collect()
@@ -244,6 +334,16 @@ impl Changed<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_did_not_change_keeps_its_number() {
+        let moved = moved("--- a\n+++ b\n@@ -2 +2,2 @@ f\n-x\n+y\n+z\n@@ -5,0 +7 @@\n+w\n@@ -9,2 +10,0 @@\n-q\n-r\n");
+        assert_eq!(moved, [(4, 3), (8, 6), (11, 11)]);
+
+        let text = "a\ny\nz\nb \\\nc\n\nint d;\n\nint e;\n";
+        assert_eq!(numbered(text, &[(4, 3)]), "a\ny\nz\n#line 3\nb \\\nc\n\n#line 6\nint d;\n\nint e;\n");
+        assert_eq!(numbered("m \\\nn \\\no\np\n", &[(2, 1)]), "m \\\nn \\\no\n#line 3\np\n", "not inside a macro");
+    }
 
     #[test]
     fn a_file_has_one_name() {

@@ -252,6 +252,18 @@ impl Object {
             .then(|| self.first[&(section, symbol.offset)])
     }
 
+    /// What an address is of, given where it points. It may point beside what it is of: a loop over a table is made to
+    /// start before it or to end after it. Where a section holds just one thing, there is only that one to mean.
+    pub fn thing_meant(&self, section: usize, offset: i64) -> Option<usize> {
+        let at = u64::try_from(offset).ok().and_then(|offset| self.thing_at(section, offset));
+        let only = || {
+            let (first, last) = (self.within[section].first()?, self.within[section].last()?);
+            let offset = self.symbols[*first].offset;
+            (offset == self.symbols[*last].offset && self.symbols[*first].kind == Kind::Data).then(|| self.first[&(section, offset)])
+        };
+        at.or_else(only)
+    }
+
     pub fn bytes(&self, symbol: usize) -> &[u8] {
         let Some((_, section)) = self.section_of(symbol) else { return &[] };
         let symbol = &self.symbols[symbol];
@@ -304,7 +316,7 @@ impl Object {
             };
             return Ok(Target::Holds(rest[..length].to_vec()));
         }
-        if let Some(thing) = within.and_then(|offset| self.thing_at(section, offset)) {
+        if let Some(thing) = self.thing_meant(section, offset) {
             let symbol = &self.symbols[thing];
             return Ok(Target::Named(named(thing), offset - i64::try_from(symbol.offset)?));
         }
@@ -319,7 +331,7 @@ impl Object {
             let (place, offset) = self.aim(reloc, code.as_ref())?;
             let thing = match place {
                 Err(symbol) => Some(symbol),
-                Ok(section) => u64::try_from(offset).ok().and_then(|offset| self.thing_at(section, offset)),
+                Ok(section) => self.thing_meant(section, offset),
             };
             if let Some(thing) = thing {
                 refers.entry(thing).or_default().push(*reloc);
