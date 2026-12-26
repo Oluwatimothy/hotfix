@@ -40,6 +40,8 @@ since() { inside "$1" cut -d. -f1 /proc/uptime; }
 rolls() { hotfix roll "$@" > "$place/rolled" 2>&1; }
 says() { grep -q "$1" "$place/rolled"; }
 does_not_roll() { ! rolls "$@"; }
+is_kept() { hotfix status "$place/pipe" | grep "$1" | grep -qv 'a restart would lose'; }
+until_so() { local end=$((SECONDS + $1)); shift; until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep .1; done; }
 
 # make NAME DISK [ARGUMENT...]: a machine on a copy of a disk
 make() {
@@ -64,6 +66,18 @@ check "it is rolled out"                                 rolls "$place/pipe"
 check "every machine has it"                             all has_it "$one" "$two" "$three" "$sleeper"
 check "it is taken back"                                 rolls "$place/none" --undo-all
 check "no machine has it"                                all has_it_not "$one" "$two" "$three" "$sleeper"
+
+# As when the disk of the worker is nearly full: virtax has the writes of its machines wait then.
+musl-gcc -Os -static -o "$place/freeze" "$here/guest/freeze.c"
+quiet vx machine fs write "$three" /freeze --mode 755 --input "$place/freeze"
+inside "$three" /freeze 12
+check "it is rolled out to one that cannot write as well" rolls "$place/pipe"
+check "which has it"                                     has_it "$three"
+check "and says that a restart would lose it"            says "$three.*a restart would lose"
+check "which is so until it can write again"             until_so 30 is_kept "$three"
+quiet vx machine stop "$three" --wait; quiet vx machine start "$three" --wait; sleep 2
+check "and then it has it after a restart as well"       has_it "$three"
+check "it is taken back"                                 rolls "$place/none" --undo-all
 
 quiet vx machine hibernate "$sleeper" --wait
 check "it is rolled out while one machine sleeps"        rolls "$place/pipe"
@@ -118,7 +132,6 @@ check "it is taken back"                                 rolls "$place/none" --u
 check "no machine has it"                                all has_it_not "${machines[@]}"
 
 # And now a directory that is kept to, with the next change coming while the last one is still watched.
-until_so() { local end=$((SECONDS + $1)); shift; until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep .1; done; }
 changed_one() { for first in "${everyone[@]}"; do has_it "$first" || return 0; done; return 1; }
 mkdir "$place/kept"; cp "$place"/pipe/* "$place/kept"
 hotfix serve "$place/kept" --listen 127.0.0.1:0 --soak 5000 > "$place/served" 2>&1 & serving=$!
