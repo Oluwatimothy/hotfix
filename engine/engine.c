@@ -67,7 +67,6 @@
 
 static DEFINE_MUTEX(lock);
 static LIST_HEAD(fixes);
-static struct proc_dir_entry *file;
 static struct workqueue_struct *worker;
 
 /* Code that no task may be inside of when a move is made. */
@@ -476,7 +475,6 @@ static void touch(struct move *move)
 			text_poke(at, &byte, 1);
 			cond_resched();
 		}
-	WRITE_ONCE(writing, NULL);
 	move->touched = true;
 }
 
@@ -976,12 +974,12 @@ static int __init begin(void)
 	worker = alloc_workqueue("hotfix", WQ_UNBOUND | WQ_HIGHPRI, 1);
 	if (!worker)
 		return -ENOMEM;
-	file = proc_create("hotfix", 0600, NULL, &operations);
-	if (!file) {
+	register_die_notifier(&traps);
+	if (!proc_create("hotfix", 0600, NULL, &operations)) {
+		unregister_die_notifier(&traps);
 		destroy_workqueue(worker);
 		return -ENOMEM;
 	}
-	register_die_notifier(&traps);
 	pr_info("engine %d is ready\n", ENGINE);
 	return 0;
 }
