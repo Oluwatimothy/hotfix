@@ -35,6 +35,8 @@ const PORT: u16 = 7400;
 pub enum Does {
     /// It goes down, and the machine is up again without.
     Crash,
+    /// It goes down before the agent has written down what it was told.
+    CrashUnnoted,
     /// It warns after this long.
     WarnAfter(Duration),
     /// It answers nothing any more after this long.
@@ -117,6 +119,10 @@ struct State {
     told: Vec<Told>,
     /// Machines whose agent does not answer.
     silent: BTreeSet<String>,
+    /// Machines whose agent takes this long to answer.
+    slow: BTreeMap<String, Duration>,
+    /// Machines that cannot go to sleep.
+    sleepless: BTreeSet<String>,
     /// How often each method was called.
     calls: BTreeMap<String, usize>,
     before: Vec<(String, String, Act)>,
@@ -211,7 +217,7 @@ impl State {
         if order.number < kernel.order.number {
             return true;
         }
-        let had = kernel.wanted();
+        let (had, before) = (kernel.wanted(), kernel.order.clone());
         kernel.order = Order { files: Vec::new(), ..order };
         let wanted = kernel.wanted();
         if wanted != had {
@@ -229,6 +235,9 @@ impl State {
         } else if does(|does| matches!(does, Does::Crash)) {
             kernel.boot += 1;
             (kernel.on, kernel.harm) = (BTreeSet::new(), "the machine went down on it".into());
+            is_up = false;
+        } else if does(|does| matches!(does, Does::CrashUnnoted)) {
+            kernel = Kernel { build_id: kernel.build_id, boot: kernel.boot + 1, order: before, ..Kernel::default() };
             is_up = false;
         } else {
             (kernel.on, kernel.since, kernel.trouble) = (wanted.clone(), Some(Instant::now()), String::new());
@@ -340,10 +349,26 @@ impl Fake {
         let _ = if does { silent.remove(id) } else { silent.insert(id.into()) };
     }
 
+    /// Whatever the agent of a machine does, it says so only after this long.
+    pub fn answers_after(&self, id: &str, long: Duration) {
+        self.state().slow.insert(id.into(), long);
+    }
+
+    pub fn does_not_sleep(&self, id: &str) {
+        self.state().sleepless.insert(id.into());
+    }
+
     /// Somebody asks a machine to stop, and it takes its time.
     pub fn is_to_stop(&self, id: &str) {
         if let Ok(one) = self.state().one(id) {
             one.placed.wanted = model::Phase::Stopped.into();
+        }
+    }
+
+    /// Somebody asks a machine that sleeps to wake, and it takes its time.
+    pub fn is_to_wake(&self, id: &str) {
+        if let Ok(one) = self.state().one(id) {
+            one.placed.wanted = model::Phase::Running.into();
         }
     }
 
@@ -407,9 +432,10 @@ impl Fake {
                 build_id: starts_with.unwrap_or(kernel.build_id.clone()),
                 boot: kernel.boot + 1,
                 order: kernel.order.clone(),
+                harm: kernel.harm.clone(),
                 ..Kernel::default()
             };
-            /* The agent has the last order on the machine's disk. */
+            /* The agent has the last order on the machine's disk, and what came of it. */
             let order = kernel.order.clone();
             state.take(id, order);
         }
@@ -471,6 +497,8 @@ impl Fake {
             }
             state.look(&id)
         };
+        let slow = self.state().slow.get(&id).copied().unwrap_or_default();
+        tokio::time::sleep(slow).await;
         match answer {
             Some(report) => Ok(i::Chunk { bytes: report.encode_to_vec() }.encode_to_vec()),
             None => std::future::pending().await,
@@ -550,6 +578,9 @@ impl Fake {
 
     fn sent(&self, id: &str, to: Phase) -> Result<Vec<u8>, Status> {
         self.state().one(id)?;
+        if to == Phase::Hibernated && self.state().sleepless.contains(id) {
+            return Err(Status::internal("it does not hold still"));
+        }
         self.goes(id, to);
         let wanted = self.state().one(id)?.placed.wanted;
         Ok(cluster::Wanted { machine: id.into(), wanted, gently: None }.encode_to_vec())

@@ -31,7 +31,7 @@ fn two() -> Wanted {
 /// A rollout as `hotfix roll` does one: what came of it, how each machine stood at last, and how many rehearsals went well.
 async fn roll_as(fleet: &Fleet, wanted: &Wanted, how: &Manner) -> Result<(Rolled, BTreeMap<String, Seen>, usize)> {
     let (says, mut said) = mpsc::channel(4096);
-    let rolled = fleet.roll(fleet.machines().await?, wanted, how, &says).await?;
+    let rolled = fleet.roll(fleet.machines().await?, wanted, how, &says).await;
     drop(says);
     let (mut last, mut well) = (BTreeMap::new(), 0);
     while let Some(said) = said.recv().await {
@@ -43,8 +43,25 @@ async fn roll_as(fleet: &Fleet, wanted: &Wanted, how: &Manner) -> Result<(Rolled
     Ok((rolled, last, well))
 }
 
+/// Has these machines alone know their kernel, for a fix that is of no more interest.
+async fn known(fleet: &Fleet, wanted: &[(&str, &str)]) -> Result<()> {
+    let (rolled, ..) = roll(fleet, &Wanted::of_ids(wanted)).await?;
+    assert_eq!((rolled.hurt, rolled.not, rolled.spared), (0, 0, 0));
+    Ok(())
+}
+
 async fn roll(fleet: &Fleet, wanted: &Wanted) -> Result<(Rolled, BTreeMap<String, Seen>, usize)> {
     roll_as(fleet, wanted, &manner(Go::Tell)).await
+}
+
+/// Waits until so many were told something. A rollout that ended before that tells nobody any more.
+async fn until_told(fake: &Fake, count: usize) {
+    let told = async {
+        while fake.told().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), told).await.expect("so many are told");
 }
 
 fn many(fake: &Fake, name: &str, kernel: &str, count: usize) -> Vec<String> {
@@ -290,15 +307,156 @@ async fn one_that_is_being_stopped_need_not_answer() -> Result<()> {
     let cluster = fake.clone();
     /* While the second wave is changed, somebody stops the machine of the first. */
     let stopping = tokio::spawn(async move {
-        while cluster.told().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        until_told(&cluster, 2).await;
         cluster.is_to_stop(&first);
         cluster.answers(&first, false);
     });
     let (rolled, last, _) = roll(&fleet, &one()).await?;
     stopping.await?;
     assert_eq!((rolled.hurt, rolled.spared), (0, 0), "{last:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_that_its_owner_stops_or_starts_anew_is_not_hurt() -> Result<()> {
+    for anew in [false, true] {
+        let (fake, fleet) = Fake::start().await;
+        let a = many(&fake, "a", "aa", 6);
+        let (cluster, first, second) = (fake.clone(), a[0].clone(), a[1].clone());
+        /* While they are watched. */
+        let meddling = tokio::spawn(async move {
+            for (count, id) in [(1, first), (2, second)] {
+                until_told(&cluster, count).await;
+                tokio::time::sleep(SOAK / 5).await;
+                cluster.goes(&id, Phase::Stopped);
+                if anew {
+                    cluster.goes(&id, Phase::Running);
+                }
+            }
+        });
+        let (rolled, last, _) = roll(&fleet, &one()).await?;
+        meddling.await?;
+        assert_eq!((rolled.hurt, rolled.spared), (0, 0), "{last:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_that_went_down_and_does_not_know_of_it_is_hurt() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    many(&fake, "a", "aa", 6);
+    fake.fix("hf_a", "a-00", Does::CrashUnnoted);
+    let (rolled, last, _) = roll(&fleet, &one()).await?;
+    assert_eq!(rolled, Rolled { hurt: 1, spared: 5, ..Rolled::default() });
+    assert!(matches!(&last["a-00"].standing, Standing::Hurt(why) if why.contains("does not know of it")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sleeper_that_does_not_get_through_its_wake_ends_the_rollout() -> Result<()> {
+    for has_its_order in [false, true] {
+        let (fake, fleet) = Fake::start().await;
+        let a = many(&fake, "a", "aa", 4);
+        known(&fleet, &[("hf_0", "aa")]).await?;
+        a.iter().for_each(|id| fake.goes(id, Phase::Hibernated));
+        if has_its_order {
+            assert_eq!(roll(&fleet, &one()).await?.0.ready, 4);
+        }
+        fake.forget();
+        fake.fix("hf_a", "", Does::HangAfter(Duration::ZERO));
+        fake.fix("hf_a", "hotfix copy", Does::WarnAfter(Duration::MAX));
+        /* Nor may it be able to sleep again. */
+        a.iter().for_each(|id| fake.does_not_sleep(id));
+        let (rolled, ..) = roll_as(&fleet, &one(), &manner(Go::Wake)).await?;
+        assert_eq!(rolled, Rolled { hurt: 1, spared: 3, ..Rolled::default() });
+        assert_eq!(fake.told().len(), 1);
+        a.iter().for_each(|id| fake.goes(id, Phase::Running));
+        assert_eq!(fake.told().len(), 1, "nor do the others find it as they wake");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_that_is_hurt_and_cannot_sleep_again_is_said_to_be_hurt() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    let a = fake.machine("a", "aa");
+    known(&fleet, &[("hf_0", "aa")]).await?;
+    fake.goes(&a, Phase::Hibernated);
+    fake.does_not_sleep(&a);
+    fake.fix("hf_a", "a", Does::WarnAfter(SOAK));
+    let machine = fleet.machines().await?.remove(0);
+    let seen = fleet.see(machine, &one(), &Manner { tried: None, ..manner(Go::Wake) }).await;
+    assert!(matches!(&seen.standing, Standing::Hurt(why) if why.contains("warned")), "{:?}", seen.standing);
+    Ok(())
+}
+
+#[tokio::test]
+async fn harm_ends_the_rollout_however_late_it_is_found() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    let a = many(&fake, "a", "aa", 4);
+    known(&fleet, &[("hf_0", "aa")]).await?;
+    /* The first has it, and is hurt after a while. The others sleep. */
+    fake.fix("hf_a", "a-00", Does::WarnAfter(SOAK * 3));
+    let (says, _said) = mpsc::channel(4096);
+    let first = fleet.machines().await?.into_iter().filter(|machine| machine.id.as_str() == a[0]).collect();
+    assert_eq!(fleet.roll(first, &one(), &manner(Go::Tell), &says).await.right, 1);
+    a[1..].iter().for_each(|id| fake.goes(id, Phase::Hibernated));
+    tokio::time::sleep(SOAK * 3).await;
+    /* It answers only once it is asked again. */
+    fake.answers(&a[0], false);
+    let its = a[0].clone();
+    fake.before("Machine/Get", &a[0], move |fake| fake.answers(&its, true));
+    let (rolled, ..) = roll(&fleet, &one()).await?;
+    assert_eq!(rolled, Rolled { hurt: 1, spared: 3, ..Rolled::default() });
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_order_that_was_taken_away_again_is_not_said_to_be_ready() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    let a = many(&fake, "a", "aa", 3);
+    known(&fleet, &[("hf_0", "aa")]).await?;
+    a[1..].iter().for_each(|id| fake.goes(id, Phase::Hibernated));
+    /* One wakes as the orders are laid, is changed like those that run, and goes down. */
+    fake.fix("hf_a", "a-02", Does::Crash);
+    let other = a[2].clone();
+    fake.before("Inside/Environment", &a[2], move |fake| fake.goes(&other, Phase::Running));
+    let (rolled, last, _) = roll(&fleet, &one()).await?;
+    assert_eq!(rolled, Rolled { right: 1, hurt: 1, spared: 1, ..Rolled::default() }, "{last:?}");
+    fake.goes(&a[1], Phase::Running);
+    assert_eq!(fake.has(&a[1]), ["hf_0"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_order_that_is_older_than_what_a_machine_was_told_is_not_ready() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    let a = fake.machine("a", "aa");
+    known(&fleet, &[("hf_0", "aa")]).await?;
+    fake.goes(&a, Phase::Hibernated);
+    assert_eq!(roll(&fleet, &one()).await?.0.ready, 1);
+    /* It wakes while nobody looks, is told of something more that it cannot have, and sleeps again. */
+    fake.goes(&a, Phase::Running);
+    fake.fix("hf_c", "a", Does::Nothing);
+    assert_eq!(roll(&fleet, &Wanted::of_ids(&[("hf_a", "aa"), ("hf_c", "aa")])).await?.0.not, 1);
+    fake.goes(&a, Phase::Hibernated);
+    assert_eq!(roll(&fleet, &one()).await?.0.ready, 1);
+    fake.goes(&a, Phase::Running);
+    fake.forget();
+    assert_eq!((roll(&fleet, &one()).await?.0.right, fake.told().len()), (1, 0), "it is as it was said to be, without more");
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_that_is_about_to_wake_is_not_said_to_be_ready() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    let a = fake.machine("a", "aa");
+    known(&fleet, &[("hf_0", "aa")]).await?;
+    fake.goes(&a, Phase::Hibernated);
+    let its = a.clone();
+    fake.before("Inside/Environment", &a, move |fake| fake.is_to_wake(&its));
+    let (rolled, last, _) = roll(&fleet, &one()).await?;
+    assert_eq!(rolled, Rolled { not: 1, ..Rolled::default() }, "{last:?}");
     Ok(())
 }
 
@@ -360,11 +518,15 @@ impl Drop for Kept {
 
 impl Kept {
     fn begin(fleet: &Fleet, fixes: &[(&str, &str)]) -> Result<Self> {
+        Self::begin_as(fleet, fixes, Go::Tell)
+    }
+
+    fn begin_as(fleet: &Fleet, fixes: &[(&str, &str)], go: Go) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         fixes.iter().try_for_each(|(id, build_id)| write(directory.path(), id, build_id))?;
         let (board, seen) = watch::channel(Board::default());
         let trust = Trust::read([&*key().public()])?;
-        let keep = Keep { fleet: fleet.clone(), directory: directory.path().into(), trust, manner: manner(Go::Tell), board };
+        let keep = Keep { fleet: fleet.clone(), directory: directory.path().into(), trust, manner: manner(go), board };
         Ok(Self { directory, board: seen, running: tokio::spawn(keep.run()) })
     }
 
@@ -445,6 +607,58 @@ async fn one_that_hangs_long_after_is_noticed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn one_that_woke_with_its_order_is_on_trial_too() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    let a = many(&fake, "a", "aa", 3);
+    known(&fleet, &[("hf_0", "aa")]).await?;
+    a[1..].iter().for_each(|id| fake.goes(id, Phase::Hibernated));
+    let mut kept = Kept::begin(&fleet, &[("hf_a", "aa")])?;
+    kept.until("two sleep", |board| (stand(board, "right"), stand(board, "ready")) == (1, 2) && !board.rolling).await;
+    fake.fix("hf_a", "a-01", Does::HangAfter(SOAK * 4));
+    fake.goes(&a[1], Phase::Running);
+    kept.until("one is awake", |board| stand(board, "right") == 2).await;
+    let board = kept.until("and hangs", |board| board.halted.is_some()).await;
+    assert_eq!(stand(&board, "hurt"), 1);
+    kept.until("the other is spared", |board| stand(board, "ready") == 0 && !board.rolling).await;
+    fake.goes(&a[2], Phase::Running);
+    assert_eq!(fake.has(&a[2]), ["hf_0"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sleeper_that_cannot_be_changed_is_not_woken_all_the_time() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    let a = many(&fake, "a", "aa", 2);
+    known(&fleet, &[("hf_0", "aa")]).await?;
+    fake.goes(&a[1], Phase::Hibernated);
+    fake.fix("hf_a", "a-01", Does::Nothing);
+    let mut kept = Kept::begin_as(&fleet, &[("hf_a", "aa")], Go::Wake)?;
+    kept.until("one cannot", |board| (stand(board, "right"), stand(board, "not")) == (1, 1) && !board.rolling).await;
+    /* Somebody has something else to do with it. */
+    fake.goes(&a[1], Phase::Running);
+    fake.goes(&a[1], Phase::Hibernated);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let wakes = fake.calls("Machine/Wake");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(fake.calls("Machine/Wake"), wakes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_kernel_that_only_stopped_machines_have_waits_for_the_first_that_runs() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    let (_, b) = (fake.machine("a", "aa"), fake.machine("b", "bb"));
+    known(&fleet, &[("hf_0", "aa"), ("hf_1", "bb")]).await?;
+    fake.goes(&b, Phase::Stopped);
+    let mut kept = Kept::begin(&fleet, &[("hf_a", "aa"), ("hf_b", "bb")])?;
+    kept.until("one is stopped", |board| (stand(board, "right"), stand(board, "not")) == (1, 1) && !board.rolling).await;
+    let new = fake.machine("b-new", "bb");
+    kept.until("one runs", |board| stand(board, "right") == 2).await;
+    assert_eq!(fake.has(&new), ["hf_b"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn one_that_is_started_anew_by_somebody_is_not_hurt() -> Result<()> {
     let (fake, fleet) = Fake::start().await;
     let a = many(&fake, "a", "aa", 2);
@@ -461,12 +675,8 @@ async fn one_that_is_started_anew_by_somebody_is_not_hurt() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn nobody_is_said_to_be_right_before_that_is_known() -> Result<()> {
-    let (fake, fleet) = Fake::start().await;
-    many(&fake, "a", "aa", 5);
-    let mut kept = Kept::begin(&fleet, &[("hf_a", "aa")])?;
-    kept.until("all have it", |board| stand(board, "right") == 5 && !board.rolling).await;
+/// Has more be wanted, and sees that nobody is said to be right with less from then on.
+async fn more_is_wanted(fake: &Fake, fleet: &Fleet, kept: &Kept) -> Result<()> {
     let mut board = kept.board.clone();
     let watching = tokio::spawn(async move {
         loop {
@@ -487,4 +697,39 @@ async fn nobody_is_said_to_be_right_before_that_is_known() -> Result<()> {
     let had = fleet.machines().await?.iter().map(|machine| fake.has(machine.id.as_str())).collect::<BTreeSet<_>>();
     assert_eq!(had, BTreeSet::from([vec!["hf_a".to_owned(), "hf_b".to_owned()]]));
     Ok(())
+}
+
+#[tokio::test]
+async fn nobody_is_said_to_be_right_before_that_is_known() -> Result<()> {
+    let (fake, fleet) = Fake::start().await;
+    many(&fake, "a", "aa", 5);
+    let mut kept = Kept::begin(&fleet, &[("hf_a", "aa")])?;
+    kept.until("all have it", |board| stand(board, "right") == 5 && !board.rolling).await;
+    more_is_wanted(&fake, &fleet, &kept).await
+}
+
+#[tokio::test]
+async fn what_is_said_of_what_was_wanted_before_is_not_heard() -> Result<()> {
+    let long = Duration::from_millis(700);
+    /* The second wave is told, and has done it only once something else is wanted. */
+    let (fake, fleet) = Fake::start().await;
+    let a = many(&fake, "a", "aa", 5);
+    let kept = Kept::begin(&fleet, &[("hf_a", "aa")])?;
+    until_told(&fake, 1).await;
+    a.iter().for_each(|id| fake.answers_after(id, long));
+    until_told(&fake, 2).await;
+    a.iter().for_each(|id| fake.answers_after(id, Duration::ZERO));
+    more_is_wanted(&fake, &fleet, &kept).await?;
+
+    /* So has one that came later, and was seen to on its own. */
+    let (fake, fleet) = Fake::start().await;
+    many(&fake, "a", "aa", 4);
+    let mut kept = Kept::begin(&fleet, &[("hf_a", "aa")])?;
+    kept.until("all have it", |board| stand(board, "right") == 4 && !board.rolling).await;
+    fake.forget();
+    let new = fake.machine("new", "aa");
+    fake.answers_after(&new, long);
+    until_told(&fake, 1).await;
+    fake.answers_after(&new, Duration::ZERO);
+    more_is_wanted(&fake, &fleet, &kept).await
 }

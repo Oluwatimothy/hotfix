@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use virtax::{Arrival, Arriving, Client, Machine, NodeName};
 
@@ -30,6 +31,8 @@ pub use wanted::Wanted;
 
 use orders::Orders;
 
+/// Machines that are seen to at the same time.
+const AT_ONCE: usize = 64;
 /// The longest that a machine is waited for on its way from one phase to another.
 const ARRIVES_WITHIN: Duration = Duration::from_secs(60);
 
@@ -75,6 +78,23 @@ impl Fleet {
         let run = format!("{begun:x}-{}", std::process::id());
         Ok(Self { client, service: service.to_owned(), trust, run, orders: Arc::default(), turns: Turns::default() })
     }
+}
+
+/// Does the same with each of many, so many at a time.
+pub(crate) async fn each<Item, Done, Work>(items: impl IntoIterator<Item = Item>, work: impl Fn(Item) -> Work) -> Vec<Done>
+where
+    Done: Send + 'static,
+    Work: Future<Output = Done> + Send + 'static,
+{
+    let (slots, mut at_work) = (Arc::new(Semaphore::new(AT_ONCE)), JoinSet::new());
+    for item in items {
+        let (slots, work) = (slots.clone(), work(item));
+        at_work.spawn(async move {
+            let _slot = slots.acquire().await;
+            work.await
+        });
+    }
+    at_work.join_all().await
 }
 
 /// What `work` comes to, unless it takes longer than `most`: a cluster that lost a worker may leave a call without an

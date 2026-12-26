@@ -7,6 +7,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 const FILE: &str = "/proc/hotfix";
+/// The longest that the engine is at work beyond what it was given to wait. When its thread was ended by a fault, it says
+/// for ever that it is.
+const AT_WORK: Duration = Duration::from_secs(10);
 /// The engine that the fixes of today are made for. One that is in a kernel stays until that starts again.
 pub const OURS: u32 = 1;
 
@@ -114,6 +117,10 @@ pub fn there() -> bool {
 ///
 /// When it does not answer, or has been at work for longer than it can take.
 pub fn look() -> Result<Option<State>> {
+    look_within(AT_WORK)
+}
+
+fn look_within(most: Duration) -> Result<Option<State>> {
     let begun = std::time::Instant::now();
     loop {
         match fs::read_to_string(FILE) {
@@ -124,8 +131,8 @@ pub fn look() -> Result<Option<State>> {
                 }
             }
         }
-        if begun.elapsed() > Duration::from_secs(60) {
-            bail!("the engine has been at work for a minute");
+        if begun.elapsed() > most {
+            bail!("the engine has been at work for {most:?}");
         }
         std::thread::sleep(Duration::from_micros(500));
     }
@@ -147,7 +154,7 @@ pub fn switch(on: &[&str], off: &[&str], wait: Duration) -> Result<State> {
         }
     }
     fs::write(FILE, says).context("the engine cannot be asked")?;
-    look()?.context("the engine went away")
+    look_within(wait + AT_WORK)?.context("the engine went away")
 }
 
 #[cfg(test)]

@@ -64,7 +64,7 @@ fn line(seen: &Seen) -> String {
         Standing::Right => {
             let report = seen.report.as_ref();
             let count = report.map_or(0, |report| report.fixes.iter().filter(|fix| fix.in_force).count());
-            let last = report.and_then(|report| report.last.as_ref()).filter(|_| seen.told);
+            let last = report.and_then(|report| report.last.as_ref()).filter(|_| seen.told.is_some());
             let still =
                 last.map(|last| format!(", stood still for {:.0} us", Duration::from_nanos(last.stopped_ns).as_secs_f64() * 1e6));
             let asleep = if machine.phase == Phase::Running { "" } else { ", and asleep again" };
@@ -135,7 +135,7 @@ pub async fn roll(args: &WantedArgs, undo_all: bool, how: &Manner) -> Result<Exi
     );
     let fleet = args.fleet().await?;
     let (says, printing) = printing();
-    let rolled = cleanly(&fleet, async { fleet.roll(fleet.machines().await?, &wanted, how, &says).await }).await?;
+    let rolled = cleanly(&fleet, async { Ok(fleet.roll(fleet.machines().await?, &wanted, how, &says).await) }).await?;
     drop(says);
     printing.await?;
     Ok(sum(&rolled))

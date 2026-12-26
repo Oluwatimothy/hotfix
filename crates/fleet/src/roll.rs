@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 use virtax::{Machine, MachineId, Phase};
 
 use crate::copy::is_copy;
-use crate::{Fleet, Go, Rehearsed, Seen, Standing, Wanted, within};
+use crate::{AT_ONCE, Fleet, Go, Rehearsed, Seen, Standing, Wanted, each, within};
 
 const FIRST: usize = 1;
 const GROWS: usize = 4;
@@ -29,8 +29,6 @@ const ASKED_FOR_A_COPY: usize = 3;
 const ASKS_ANOTHER_WITHIN: Duration = Duration::from_secs(10);
 /// To be copied holds a machine still for a moment, so one kernel that no copy can be had of is not tried all the time.
 const COPIES_AGAIN: Duration = Duration::from_secs(300);
-/// Machines that are seen to at the same time.
-const AT_ONCE: usize = 64;
 /// The longest that a cluster takes to say which machines it has.
 const LISTED_WITHIN: Duration = Duration::from_secs(60);
 /// A machine stands still until the last of its processors has stopped, and they stop late where many machines want the
@@ -222,23 +220,6 @@ impl Manner {
     }
 }
 
-/// Does the same with each of many, so many at a time.
-async fn each<Item, Done, Work>(items: impl IntoIterator<Item = Item>, work: impl Fn(Item) -> Work) -> Vec<Done>
-where
-    Done: Send + 'static,
-    Work: Future<Output = Done> + Send + 'static,
-{
-    let (slots, mut at_work) = (Arc::new(Semaphore::new(AT_ONCE)), JoinSet::new());
-    for item in items {
-        let (slots, work) = (slots.clone(), work(item));
-        at_work.spawn(async move {
-            let _slot = slots.acquire().await;
-            work.await
-        });
-    }
-    at_work.join_all().await
-}
-
 impl Fleet {
     /// Every machine of the cluster, but for the copies that a rehearsal has running.
     ///
@@ -323,20 +304,19 @@ impl Fleet {
     /// fixes, and they grow only as machines come out of them that have what is wanted and are well. After each wave
     /// all that were changed so far are looked at again. Those that go on sleeping come last: they run nothing until
     /// they wake.
-    ///
-    /// # Errors
-    ///
-    /// When the cluster does not answer.
-    pub async fn roll(&self, machines: Vec<Machine>, wanted: &Wanted, how: &Manner, says: &mpsc::Sender<Said>) -> Result<Rolled> {
-        let rolled = self.roll_on(machines, wanted, how, says).await;
+    pub async fn roll(&self, machines: Vec<Machine>, wanted: &Wanted, how: &Manner, says: &mpsc::Sender<Said>) -> Rolled {
+        let mut rollout = self.roll_on(machines, wanted, how, says).await;
         /* What was no good for one is not to come to another later on, as that wakes or as a task of it leaves. */
-        if how.halt.is_called() {
-            self.withdraw(wanted).await.context("some machines could not be told to stop trying")?;
+        if rollout.is_over(how) {
+            match self.withdraw(wanted).await {
+                Ok(machines) => rollout.go_without(&machines),
+                Err(error) => eprintln!("machines may still find their orders as they wake: {error:#}"),
+            }
         }
-        Ok(rolled)
+        rollout.end(how, says).await
     }
 
-    async fn roll_on(&self, machines: Vec<Machine>, wanted: &Wanted, how: &Manner, says: &mpsc::Sender<Said>) -> Rolled {
+    async fn roll_on(&self, machines: Vec<Machine>, wanted: &Wanted, how: &Manner, says: &mpsc::Sender<Said>) -> Rollout {
         let mut found = self.see_all(machines, wanted, &Manner::only(Go::Meet), None).await;
         /* Those that were told before and could not be changed so far come last, or they would keep the others from it. */
         found.sort_by_key(|seen| seen.is_trying(wanted));
@@ -351,21 +331,17 @@ impl Fleet {
                 rollout.is_left(seen, how.go);
             }
         }
-        if rollout.is_any_hurt() {
-            how.halt.call();
-        }
         loop {
             self.go_in_waves(&mut rollout, wanted, how, says).await;
-            if how.halt.is_called() || !self.lay_ready(&mut rollout, wanted, how, says).await {
-                break;
+            if rollout.is_over(how) || !self.lay_ready(&mut rollout, wanted, how, says).await {
+                return rollout;
             }
         }
-        rollout.end(how, says).await
     }
 
     /// Changes machines for as long as there are any that may be.
     async fn go_in_waves(&self, rollout: &mut Rollout, wanted: &Wanted, how: &Manner, says: &mpsc::Sender<Said>) {
-        while !how.halt.is_called() {
+        while !rollout.is_over(how) {
             if !self.rehearse_what_lacks_it(rollout, wanted, how, says).await {
                 return how.halt.call();
             }
@@ -382,7 +358,8 @@ impl Fleet {
             rollout.asleep.extend(asleep);
             let machines = wave.into_iter().map(|seen| seen.machine).collect();
             let wave = self.see_all(machines, wanted, &Manner { leave: Some(leave), ..how.clone() }, Some(says)).await;
-            let told = wave.iter().filter(|seen| seen.told).map(|seen| seen.machine.id.clone()).collect::<BTreeSet<_>>();
+            let told =
+                wave.iter().filter(|seen| seen.told.is_some()).map(|seen| seen.machine.id.clone()).collect::<BTreeSet<_>>();
             for seen in wave {
                 if !rollout.goes_again(&seen, how.go) {
                     if seen.held {
@@ -397,10 +374,7 @@ impl Fleet {
             if !how.halt.is_called() {
                 tokio::time::sleep(how.soak).await;
             }
-            self.look_back(rollout, &told, wanted, says).await;
-            if rollout.is_any_hurt() {
-                how.halt.call();
-            }
+            self.look_back(rollout, wanted, says).await;
             rollout.came_out(&told);
         }
     }
@@ -423,13 +397,12 @@ impl Fleet {
         any
     }
 
-    /// Looks again at every machine that this rollout has changed so far, and not only at `the_last`: harm may take its
-    /// time.
-    async fn look_back(&self, rollout: &mut Rollout, the_last: &BTreeSet<MachineId>, wanted: &Wanted, says: &mpsc::Sender<Said>) {
-        let changed = rollout.done.extract_if(.., |_, seen| seen.told).map(|(_, seen)| seen).collect::<Vec<_>>();
+    /// Looks again at every machine that has been changed so far, and not only at the last: harm may take its time.
+    async fn look_back(&self, rollout: &mut Rollout, wanted: &Wanted, says: &mpsc::Sender<Said>) {
+        let changed = rollout.done.extract_if(.., |_, seen| seen.told.is_some()).map(|(_, seen)| seen).collect::<Vec<_>>();
         let looked_at = each(changed, |before| {
-            let (fleet, wanted, soon) = (self.clone(), wanted.clone(), the_last.contains(&before.machine.id));
-            async move { (before.standing.clone(), fleet.look_again(before, &wanted, soon).await) }
+            let (fleet, wanted) = (self.clone(), wanted.clone());
+            async move { (before.standing.clone(), fleet.look_again(before, &wanted).await) }
         });
         for (before, seen) in looked_at.await {
             let Some(seen) = seen else { continue };
@@ -495,8 +468,11 @@ impl Fleet {
         says: &mpsc::Sender<Said>,
     ) -> bool {
         let Some(tried) = &how.tried else { return true };
-        let mut at_work = JoinSet::new();
+        let (mut at_work, mut has_one) = (JoinSet::new(), BTreeSet::new());
         for (kernel, machines) in rollout.to_rehearse_on(wanted, tried) {
+            if !machines.is_empty() {
+                has_one.insert(kernel.clone());
+            }
             if let Some(why) = tried.just_failed(&kernel, wanted) {
                 rollout.of(Some(&kernel)).stuck = Some(why);
                 continue;
@@ -521,7 +497,10 @@ impl Fleet {
                 }
                 Ok((kernel, Err(error))) => {
                     let why = format!("its kernel cannot be rehearsed on: {error:#}");
-                    tried.failed(&kernel, wanted, &why);
+                    /* Where there was none to copy, there may be one at any moment. */
+                    if has_one.contains(&kernel) {
+                        tried.failed(&kernel, wanted, &why);
+                    }
                     rollout.of(Some(&kernel)).stuck = Some(why);
                 }
                 Err(error) => {
@@ -633,6 +612,24 @@ impl Rollout {
         self.done.values().any(|seen| matches!(seen.standing, Standing::Hurt(_)))
     }
 
+    /// Whether nothing more is to be changed. The first machine that was hurt sees to that, however it was found.
+    fn is_over(&self, how: &Manner) -> bool {
+        if self.is_any_hurt() {
+            how.halt.call();
+        }
+        how.halt.is_called()
+    }
+
+    /// The order that lay ready for these has been taken away again, and they are as they were.
+    fn go_without(&mut self, machines: &BTreeSet<MachineId>) {
+        let is_ready =
+            |seen: &Seen| seen.machine.phase != Phase::Running && matches!(seen.standing, Standing::Ready | Standing::Open(_));
+        for (_, mut seen) in self.done.extract_if(.., |id, seen| machines.contains(id) && is_ready(seen)) {
+            seen.standing = Standing::Not("its order was taken away again".into());
+            self.asleep.push(seen);
+        }
+    }
+
     /// Why those that sleep with this kernel do not get their orders, if that is so. Where none runs with it, the
     /// rehearsal alone has to do.
     fn held_back(&self, kernel: &str) -> Option<&str> {
@@ -701,7 +698,7 @@ impl Rollout {
     /// Counts, for each kernel, what came of a wave that `told` was in.
     fn came_out(&mut self, told: &BTreeSet<MachineId>) {
         for (kernel, of) in &mut self.kernels {
-            let its = self.done.values().filter(|seen| seen.told && seen.kernel() == kernel.as_deref());
+            let its = self.done.values().filter(|seen| seen.told.is_some() && seen.kernel() == kernel.as_deref());
             let any_not = its.clone().any(|seen| matches!(seen.standing, Standing::Not(_)) && told.contains(&seen.machine.id));
             of.came_out(its.filter(|seen| seen.standing.is_well()).count(), any_not);
         }

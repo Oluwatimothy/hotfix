@@ -47,8 +47,8 @@ message Report {
   // The id of this boot of the kernel, which a hibernation leaves as it was.
   string boot = 8;
   // What the order did to the machine, if that was no good: the kernel warned or faulted within a minute of being
-  // changed, or the machine went down. In that case it has come back without the fixes, and does without them until
-  // there is another order.
+  // changed, or the machine went down. Whenever it starts again it comes back without the fixes, and does without them
+  // until something else is ordered.
   string harm = 9;
   // Which orders the agent understands. It stays in a machine's memory for as long as that has not started again, so
   // agents of every version there ever was may be out there.
@@ -67,8 +67,11 @@ message Trial {
   Health before = 4;
   // The machine has run on well for long enough, so what happens to it from now on is not the order's doing.
   bool over = 5;
-  // The harm that was done, which this boot of the kernel does not get rid of.
+  // The harm that was done. The same is not tried again, not by another boot either.
   string harm = 6;
+  // The order itself, without files. It may get to the disk in no other way: a machine that goes down is to know what it
+  // was that it went down on.
+  Order ordered = 7;
 }
 
 // How often something went wrong in a kernel since it started.

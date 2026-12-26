@@ -1,6 +1,7 @@
 //! The guest service: virtax runs it in each machine as `hotfix-agent PLACE SOCKET`.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -80,6 +81,14 @@ struct Service {
 }
 
 impl Service {
+    /// Comes back once the agent has read what is on the disk, and knows whom to trust. Before that it has nothing to say
+    /// of how things are.
+    async fn is_configured(&self) -> Result<(), Status> {
+        let mut configured = self.configured.subscribe();
+        let is_so = tokio::time::timeout(TRUSTED_WITHIN, configured.wait_for(|configured| *configured)).await;
+        is_so.map(drop).map_err(|_| Status::unavailable("the agent has not been configured yet"))
+    }
+
     /// Does something with the keeper, away from what answers calls: the kernel may take its time.
     async fn with<T: Send + 'static>(&self, what: impl FnOnce(&mut Keeper) -> T + Send + 'static) -> Result<T, Status> {
         let done = self.quietly(what).await;
@@ -187,10 +196,7 @@ impl Guest for Service {
 impl Agent for Service {
     async fn settle(&self, request: Request<Order>) -> Result<Response<Report>, Status> {
         let order = request.into_inner();
-        let mut configured = self.configured.subscribe();
-        if tokio::time::timeout(TRUSTED_WITHIN, configured.wait_for(|configured| *configured)).await.is_err() {
-            return Err(Status::unavailable("the agent has not been configured yet"));
-        }
+        self.is_configured().await?;
         let report = self.with(move |keeper| {
             keeper.take(order)?;
             keeper.settle(Duration::from_secs(60));
@@ -201,6 +207,7 @@ impl Agent for Service {
     }
 
     async fn look(&self, _: Request<LookRequest>) -> Result<Response<Report>, Status> {
+        self.is_configured().await?;
         let report = self.with(|keeper| {
             keeper.probe();
             keeper.report()
@@ -209,8 +216,20 @@ impl Agent for Service {
     }
 }
 
+/* Nothing is written to the output that virtax gives a service, for the reason that is given with `say`. */
+fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|panic| say(panic)));
+    match serve() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            say(format_args!("the agent ends: {error:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn serve() -> Result<()> {
     let args = std::env::args().skip(1).map(PathBuf::from).collect::<Vec<_>>();
     let [place, socket] = &args[..] else { bail!("virtax runs this as hotfix-agent PLACE SOCKET") };
     let service = Service {

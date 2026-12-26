@@ -1,18 +1,24 @@
-//! What the agent says for whoever looks into the machine's log.
+//! What the agent says for whoever looks into the machine.
 //!
-//! All of it is written to the machine's serial port, where each character is a trip to the host of some 20 us, and the
-//! kernel does not let go of the processor before the last one is out. A line that named 243 fixes held up a database for
-//! a tenth of a second, a hundred times as long as putting them in. So no line gets long.
+//! It goes to the kernel's log, beside what the kernel and virtax's init say there, and not to the output that virtax gives
+//! a service. That is the machine's serial port, where each character is a trip to the host of some 20 us in which the
+//! processor does nothing else. And after a hibernation the port may take nothing any more. Then whoever writes to it waits
+//! for ever once 4 KB are waiting to go out, and virtax's init writes to it too.
 
 use std::fmt::Display;
+use std::fs;
+use std::io::Write;
 
-/// The most characters of one line, some 5 ms.
+const LOG: &str = "/dev/kmsg";
+/// The most characters of one line. The kernel takes no more than 1 KB at a time.
 const LINE: usize = 240;
 /// How many of many are named.
 const NAMED: usize = 3;
 
 pub fn say(line: impl Display) {
-    println!("{}", short(&line.to_string()));
+    /* Nothing depends on this, and least of all what the agent is there for. */
+    let log = fs::OpenOptions::new().write(true).open(LOG);
+    let _ = log.and_then(|mut log| log.write_all(format!("<6>hotfix-agent: {}\n", short(&line.to_string())).as_bytes()));
 }
 
 fn short(line: &str) -> String {

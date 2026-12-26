@@ -69,7 +69,7 @@ impl Fleet {
         let seen = self.see(machine.clone(), wanted, &how).await;
         tokio::time::sleep(soak).await;
         let gone = || Seen::new(machine, Standing::Not("it is gone".into()));
-        self.look_again(seen, wanted, true).await.unwrap_or_else(gone)
+        self.look_again(seen, wanted).await.unwrap_or_else(gone)
     }
 
     /// Makes a point like `point`, but with what is wanted in its memory, so that every machine made from it is right
