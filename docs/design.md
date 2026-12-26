@@ -126,6 +126,15 @@ sending makes whoever writes to it wait for ever, [as was seen here](#where-virt
 the kernel's log, which is memory (`dmesg` shows it), no line is longer than 240 characters, and there is one for each
 change, not for each fix.
 
+**It waits for no disk.** A guest's writes can take minutes, or not end at all, when the pool or the worker's disk is full.
+So one thread of the agent does all the writing, in order, and nobody waits for it longer than 3 seconds. The kernel gets
+its fixes all the same, and the machine is reported as fixed, but with a warning that a restart would lose them. Once the
+disk takes writes again, so do they.
+
+**It lets the machine go first.** To check and link hundreds of fixes takes a second of all processors. The threads that do
+that have the lowest priority for up to 5 seconds, then the usual one, so that a machine which is never idle comes by its
+fixes as well. When a machine starts or wakes, nobody uses it yet, and there is no such wait.
+
 A fix can bring its own test, a small program that tries the fault. The agent runs it after each change. A kernel that
 has the fix in force and still fails its test is reported as hurt.
 
@@ -190,7 +199,8 @@ not have that gap.
 
 A machine that its owner stops *by force* within a minute of a change looks, from the inside, like one that went down on
 it. The agent takes it for that, and does without the fixes until something else is ordered. That is the safer way to be
-wrong.
+wrong. One that is stopped *in its sleep* would look the same, for it never gets to end its trial. So the trial is off the
+disk while a machine is being captured, and back on it once the machine runs on.
 
 ## What it costs a cluster
 
@@ -199,11 +209,13 @@ each page is copied as it is written to for the first time after that. The engin
 anything; what else the machine does is a little slower for a moment.
 
 **A capture takes room in the storage pool**: at least two segments of 64 MiB for each disk, even when next to nothing
-changed, and virtax does not merge layers. A pool that is nearly full makes writes in the guests wait. One rehearsal is
-nothing; hundreds of them on a small pool, as in a test, are.
+changed, and virtax does not merge layers. One rehearsal is nothing; hundreds of them on a small pool, as in a test, are.
+A pool that is nearly full makes writes in the guests wait. So does the disk of a worker: virtax keeps 20 GiB of it free, or
+2 % if that is more (`worker/storage/src/vhost/room.rs`), and lets no guest write below that.
 
-**A wake takes about 150 ms longer** once a machine has the agent. virtax waits for the machine's init to answer, some 80
-ms, which it does for any guest service with a wake hook, and then for the agent, some 57 ms.
+**A wake takes about 175 ms longer** once a machine has the agent. virtax waits for the machine's init to answer, which it
+does for any guest service with a wake hook, and then for the agent. [With fixes laid ready](measured.md#machines-that-sleep)
+it takes longer still, as the machine is not shown as running without them.
 
 ## Where virtax got in the way
 

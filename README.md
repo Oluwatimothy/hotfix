@@ -1,13 +1,25 @@
-# Hotfix
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/hotfix-dark.png">
+    <img alt="Hotfix. Fixes the kernel of every machine in a virtax cluster, while they run." src="docs/pictures/hotfix-light.png">
+  </picture>
+</h1>
 
-Fixes the kernel of every machine in a [virtax](https://github.com/boxd-sh/virtax) cluster while the machines run.
+Every dash up there is a function of the kernel that [virtax](https://github.com/boxd-sh/virtax) gives its machines, 73,307
+of them. The orange ones are the 865 that Hotfix replaced under a Postgres that was answering 14,000 queries a second. Its
+processors stood still for 1.3 ms, and not one connection dropped.
 
-A kernel bug is found, and a fix is out. Today that means restarting every machine: connections drop, caches go cold,
-and whatever was in memory is lost. Machines that sleep have the old kernel in their memory, so they wake up with the
-bug, months later if need be. So does every machine made from an old point.
+**[Watch the film, 1:55](@@FILM@@)** · [How it works](docs/design.md) · [What was measured](docs/measured.md)
 
-Hotfix takes the commit that fixes the bug, makes machine code out of it for exactly the kernel that runs, and swaps the
-functions in memory. The machines stand still for @@STILL@@ and lose nothing.
+## Why
+
+A kernel bug is found, and the fix is out. To get it, every machine has to restart: connections drop, caches go cold, and
+whatever was in memory is gone. Machines that sleep are worse off. The old kernel is part of their memory, so they wake up
+with the bug, months later if need be. So does every machine that is made from an old point.
+
+Hotfix takes the commit that fixes the bug and builds the new code for exactly the kernel that is running. It tries that on a
+copy of one of your machines. Then it swaps the functions in memory, a few machines at a time. For one fix, a machine
+typically stands still for less than a tenth of a millisecond.
 
 ```console
 $ hotfix forge keyctl 5e6bf97cb --probe probes/keyctl -o fixes/
@@ -36,26 +48,60 @@ mch_58ddb0c417a0b0988d2b  sleeper              hibernated, and will be as wanted
 
 ## What is new here
 
-- **Live patching for a kernel that has no support for it.** virtax's guest kernel is built without the function tracer
-  that livepatch needs. Hotfix has an engine of its own, in one kernel module of about a thousand lines.
-- **From an upstream commit to a signed fix, with nothing done by hand.** Of the 764 commits between Linux 6.18.66 and
-  6.18.71 that change code in virtax's kernel, it makes a fix of 612. Every one of the others is refused,
-  with the reason.
-- **It rehearses on a copy of the real thing.** Before any machine is touched, one is captured with its memory, and the
-  copy goes through it all on a network that nothing leaves. Only virtax makes that cheap enough to do every time.
-- **Machines that sleep are not forgotten.** They get the fix as they wake, before virtax shows them as running. Points
-  can be baked anew with the fix in their memory.
-- **It is declarative.** A directory of fixes says what is to be in force. `hotfix serve` keeps the whole cluster that
-  way, whatever comes, wakes or starts again.
+- **Live patching for a kernel that has no support for it.** Linux's own livepatch needs a function tracer, and virtax's
+  guest kernel is built without one. Hotfix has an engine of its own, in one kernel module of about a thousand lines.
+- **From an upstream commit to a signed fix, with nothing done by hand.** 764 of the commits between Linux 6.18.66 and
+  6.18.71 change code in virtax's kernel. Hotfix makes a fix of 612 of them, and says of each of the others why not.
+- **A rehearsal on the real thing.** Not on a test system that looks like production, but on a copy of a production machine
+  as it was a second ago, memory and all. virtax makes that cheap enough to do every time.
+- **The whole fleet, awake or not.** Running machines, sleeping machines, stopped machines, points, and whatever is created
+  next.
+- **A directory is all there is to it.** The fixes in it are what is to be in force. `hotfix serve` keeps the cluster that
+  way.
 
-[How it works](docs/design.md) goes through each part. [What was measured](docs/measured.md) says how each number here
-came about, and how to get it again.
+## Under the hood
+
+```
+tcp_sendmsg_locked, in the memory of a running machine
+
+  before   f3 0f 1e fa   41 57 41 56 49   89 f6 ...    the old function: 4,291 bytes
+  after    f3 0f 1e fa   e9 67 24 9a 18   89 f6 ...    jump to the new one: 4,337 bytes
+```
+
+1. **Forge.** Each file that the commit goes into is compiled twice, with it and without it, just as virtax builds its
+kernel. The functions that came out different are the fix. Every other difference has to be accounted for, or there is no
+fix. 2. **Rehearse.** virtax captures a machine with its memory. The copy runs on a network that nothing leaves, takes the
+fix, gives it up and takes it again. If it warns, hangs or crashes, that is where the rollout ends. 3. **Swap.** The stacks
+of all tasks are walked while the machine runs on, to be sure that nobody is inside an old function. Then all processors
+stop, five bytes at each function become a jump, and they go on. It is all of the fixes in that instant, or none. 4.
+**Waves.** One machine, then 4, 16, 64. After each wave every machine that was told so far is asked how it does. One that is
+hurt ends it for all. 5. **Sleepers and points.** A machine that sleeps gets the fix as it wakes, before virtax shows it as
+running. An old point is made anew, with the fix in its memory.
+
+A machine that restarts puts its fixes in by itself. Take a file out of the directory, and that fix is undone everywhere.
 
 ## What was measured
 
-On one host with 4 processors and 16 GB, running all of virtax 0.1.21 and its own guest kernel.
+All on one host with 4 processors and 16 GB, which ran the whole of virtax 0.1.21 with its own guest kernel.
 
-@@TABLE@@
+A Postgres that 8 clients keep busy, five rounds of each:
+
+| | nothing done | **all 232 fixes put in** | a restart |
+|---|---:|---:|---:|
+| connections that broke | 0 of 8 | **0 of 8** | 8 of 8 |
+| a session with a temporary table | kept | **kept** | lost |
+| the slowest answer | 28 ms | **28 ms** | |
+| longest without a new connection | 100 ms | **120 ms** | 3,350 ms |
+
+How long a machine stands still, on 6 machines, over and over:
+
+| | median | most |
+|---|---:|---:|
+| one fix | **0.07 ms** | 4.1 ms |
+| all 232 at once, 865 functions | **1.0 ms** | 2.5 ms |
+
+It is not free. Getting 232 fixes ready takes processor time, and in those 20 seconds the database gave 19 % fewer answers.
+[What was measured](docs/measured.md) has the rest, what the numbers do not say, and how to get them again.
 
 ## Run it
 
@@ -87,8 +133,14 @@ hotfix roll fixes/                                   # rehearse, then roll out i
 `hotfix` rolls out to every machine that your API key can see. `tests/cluster/live.sh` tries all of this on a cluster with
 nothing else on it, with fixes that are right and fixes that are wrong, and asks the kernels themselves what is in force.
 
-To undo it, take the file away and roll again. `hotfix serve fixes/` keeps the cluster that way from then on and shows it
-on http://127.0.0.1:7475. `hotfix bake fixes/` makes new points of the old ones.
+To undo it, take the file away and roll again. `hotfix bake fixes/` makes new points of the old ones. `hotfix serve fixes/`
+keeps the cluster that way from then on, and shows on http://127.0.0.1:7475 how it stands. The bar is the kernel's code, from
+its first byte to its last, and the orange in it is what has been replaced:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/page-dark.png">
+  <img alt="The page of hotfix serve: all 6 machines are fixed, and where in the kernel 232 fixes are." src="docs/pictures/page-light.png">
+</picture>
 
 Fixes need no change to the machines' images. The machines need no network.
 
