@@ -191,17 +191,16 @@ fn is_right(report: &Report, wanted: &Wanted) -> bool {
     report.trouble.is_empty() && ids(report, |fix| fix.in_force) == wanted && ids(report, |fix| fix.wanted) == wanted
 }
 
-/// Whether something that the machine was ordered to have is no longer wanted. Of one that was hurt, any of it may have
-/// been what did that.
-fn takes_away(report: &Report, wanted: &Wanted) -> bool {
-    !ids(report, |fix| fix.wanted).is_subset(&wanted_ids(wanted, &report.build_id))
+/// Whether all that the machine was ordered to have is wanted still. Of one that was hurt, any of it may have been what did
+/// that. One that was hurt as it was to do without any has nothing in it that could do so again.
+fn wants_that_again(report: &Report, wanted: &Wanted) -> bool {
+    let had = ids(report, |fix| fix.wanted);
+    !had.is_empty() && had.is_subset(&wanted_ids(wanted, &report.build_id))
 }
 
 /// How a machine whose agent has answered stands.
 fn judge(report: &Report, wanted: &Wanted) -> Standing {
-    /* One that did not take it well to lose its last fix is without any now, and there is no more to be had. */
-    let may_harm = !wanted.asks_nothing_of(&report.build_id) && !takes_away(report, wanted);
-    if !report.harm.is_empty() && may_harm {
+    if !report.harm.is_empty() && wants_that_again(report, wanted) {
         Standing::Hurt(report.harm.clone())
     } else if is_right(report, wanted) {
         /* Only of what is wanted: one that does not do what it should can still be taken away. */
@@ -705,6 +704,9 @@ mod tests {
         assert!(matches!(stands(&[("hf_1", "aa"), ("hf_2", "aa"), ("hf_3", "aa")]), Standing::Hurt(_)), "more is no remedy");
         assert!(matches!(stands(&[("hf_1", "aa")]), Standing::Not(_)));
         assert!(matches!(stands(&[]), Standing::Not(_)));
+        let without = Report { harm: "it went down".into(), ..report(&[]) };
+        assert_eq!(judge(&without, &Wanted::of_ids(&[])), Standing::Right);
+        assert!(matches!(judge(&without, &Wanted::of_ids(&[("hf_1", "aa")])), Standing::Not(_)), "nor to do without for ever");
     }
 
     #[test]
