@@ -25,6 +25,8 @@ use crate::{Config, ORDERED, SPEAKS, engine, kernel, unpack};
 const PROBES_MOST: Duration = Duration::from_secs(5);
 /// How long the engine tries for, unless an order says otherwise.
 const WAIT: Duration = Duration::from_secs(1);
+/// How long a machine that is about to be captured may take until it is.
+const CAPTURED_WITHIN: Duration = Duration::from_secs(5);
 /// How long a change is on trial for. A machine that goes down within that time comes back without the fixes.
 const TRIAL: Duration = Duration::from_secs(60);
 
@@ -48,6 +50,8 @@ pub struct Keeper {
     /// The files that came with the order, by the ids of their fixes, until they are on the disk and the order too.
     unsaved: Option<BTreeMap<String, Arc<Vec<u8>>>>,
     disk: Disk,
+    /// Whether virtax waits for this, and nobody uses the machine before it is done.
+    pub is_urgent: bool,
     /// Whether the order that lay ready was taken, and is of no use there once it is on the disk.
     laid_ready: bool,
     unkept: String,
@@ -57,6 +61,8 @@ pub struct Keeper {
     trial: Option<(Instant, Trial)>,
     /// What the disk has about the last trial, or will have once it takes writes.
     last_trial: Option<Trial>,
+    /// Until when the disk is not to have the trial.
+    captured_until: Option<Instant>,
     /// Whether the order has been through its trial, on this kernel.
     proven: bool,
     /// Say what the kernel runs, and how it does.
@@ -87,11 +93,13 @@ impl Keeper {
             trouble: String::new(),
             unsaved: None,
             disk: Disk::default(),
+            is_urgent: true,
             laid_ready: false,
             unkept: String::new(),
             harm: String::new(),
             trial: None,
             last_trial: None,
+            captured_until: None,
             proven: false,
             look: engine::look,
             health: kernel::health,
@@ -209,7 +217,7 @@ impl Keeper {
             return Ok(());
         }
         let files = unpack(&std::mem::take(&mut order.files))?;
-        let fixes = at_once(&files, |file| Fix::open(file, &self.trust))?;
+        let fixes = at_once(&files, self.is_urgent, |file| Fix::open(file, &self.trust))?;
         let (had, before) = (self.wanted(), std::mem::replace(&mut self.order, order).number);
         if self.order.number > before && self.wanted() == had {
             self.renumber(before);
@@ -332,8 +340,31 @@ impl Keeper {
         }
     }
 
+    /// The machine is about to be captured. One that never ran on may start from what its disk has by then, such as when it
+    /// is stopped in its sleep. That is not to look as if it had gone down, so the disk is without the trial meanwhile.
+    pub fn is_captured(&mut self) {
+        self.save();
+        if self.trial.is_some() && !self.proven {
+            self.captured_until = Some(Instant::now() + CAPTURED_WITHIN);
+            self.last_trial = None;
+            let _ = self.disk.remove(vec![self.place.join(TRIAL_FILE)]);
+        }
+    }
+
+    /// The machine runs on after that.
+    pub fn goes_on(&mut self) {
+        self.captured_until = None;
+        self.watch();
+    }
+
     /// Looks whether a change that is on trial has done harm.
     pub fn watch(&mut self) {
+        if self.captured_until.is_some_and(|until| until <= Instant::now()) {
+            self.captured_until = None;
+        }
+        if let (Some((_, trial)), None, None) = (&self.trial, &self.last_trial, self.captured_until) {
+            self.write_trial(&trial.clone());
+        }
         let Some((begun, trial)) = &self.trial else { return };
         let over = begun.elapsed() >= TRIAL;
         if let Some(harm) = kernel::harm(&trial.before.unwrap_or_default(), &(self.health)())
@@ -439,7 +470,7 @@ impl Keeper {
         {
             kernel::load(&fix.manifest.engine, fix.engine.clone(), *slide).context("the engine")?;
         }
-        at_once(&loads, |(fix, slide)| {
+        at_once(&loads, self.is_urgent, |(fix, slide)| {
             kernel::load(&fix.manifest.code, fix.code.clone(), *slide).with_context(|| fix.manifest.name.clone())
         })?;
         let state = engine::switch(new, off, wait)?;
@@ -691,6 +722,33 @@ mod tests {
         let said = keeper.probed.into_values().collect::<Vec<_>>();
         assert_eq!(said, [Probe::Fixed, Probe::Vulnerable, Probe::Unknown]);
         assert!(!place.path().join("kept").exists(), "nothing of that is on the disk");
+        Ok(())
+    }
+
+    #[test]
+    fn one_that_is_stopped_in_its_sleep_did_not_go_down() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let boot = |boot: &str| -> Result<Keeper> {
+            let mut keeper = on(&place, kernel("aa"), boot.into());
+            keeper.configure(&config(&key))?;
+            Ok(keeper)
+        };
+        let mut keeper = boot("1")?;
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        keeper.begin_trial();
+        keeper.is_captured();
+        keeper.watch();
+        assert!(boot("2")?.harm.is_empty(), "nothing was wrong with it");
+        keeper.goes_on();
+        assert!(keeper.trial.is_some() && !boot("3")?.harm.is_empty(), "it woke, and then it went down");
+
+        let mut keeper = boot("4")?;
+        told(&mut keeper, order(6, &[], vec![]))?;
+        keeper.begin_trial();
+        keeper.is_captured();
+        keeper.captured_until = Some(Instant::now());
+        keeper.watch();
+        assert!(!boot("5")?.harm.is_empty(), "it ran on after a point was made of it, and then it went down");
         Ok(())
     }
 

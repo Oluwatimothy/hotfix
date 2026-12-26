@@ -156,6 +156,7 @@ impl Guest for Service {
     async fn configure(&self, request: Request<ConfigureRequest>) -> Result<Response<ConfigureAnswer>, Status> {
         let config = request.into_inner().config;
         let done = self.with(move |keeper| {
+            keeper.is_urgent = true;
             let done = keeper.configure(&config);
             keeper.settle(AT_A_HOOK);
             done
@@ -171,7 +172,11 @@ impl Guest for Service {
         let moment = request.into_inner().moment();
         let mut configured = self.configured.subscribe();
         configured.mark_unchanged();
-        let taken = self.with(|keeper| keeper.take_ordered().map(|()| keeper.settle(AT_A_HOOK))).await?;
+        let taken = self.with(|keeper| {
+            keeper.is_urgent = true;
+            keeper.take_ordered().map(|()| keeper.settle(AT_A_HOOK))
+        });
+        let taken = taken.await?;
         if let Err(error) = taken {
             say(format_args!("the order that lies ready cannot be taken yet: {error:#}"));
             let _ = tokio::time::timeout(CONFIGURED_WITHIN, configured.changed()).await;
@@ -184,9 +189,7 @@ impl Guest for Service {
             .await?;
         }
         /* What is made from the machine is to have the order as well. When it wakes, nobody waits for that. */
-        if moment == Hook::BeforeCapture {
-            self.with(Keeper::save).await?;
-        }
+        self.with(if moment == Hook::BeforeCapture { Keeper::is_captured } else { Keeper::goes_on }).await?;
         say(format_args!("{} is settled", moment.as_str_name()));
         Ok(Response::new(HookAnswer { done: true }))
     }
@@ -198,6 +201,7 @@ impl Agent for Service {
         let order = request.into_inner();
         self.is_configured().await?;
         let report = self.with(move |keeper| {
+            keeper.is_urgent = false;
             keeper.take(order)?;
             keeper.settle(Duration::from_secs(60));
             keeper.probe();

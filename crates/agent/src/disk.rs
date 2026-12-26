@@ -66,7 +66,7 @@ impl Disk {
         self.work(move || {
             fs::create_dir_all(&place)?;
             let new = |name: &str| place.join(format!(".{name}.new"));
-            at_once(&files, |(name, bytes)| {
+            at_once(&files, false, |(name, bytes)| {
                 let mut file = fs::File::create(new(name))?;
                 file.write_all(bytes)?;
                 Ok(file.sync_all()?)
@@ -76,16 +76,22 @@ impl Disk {
         })
     }
 
-    /// Takes files away, if they are there.
+    /// Takes files of one directory away, if they are there, so that they stay away if the memory is lost right after that:
+    /// a machine that sleeps can be stopped without it running once more.
     pub fn remove(&mut self, files: Vec<PathBuf>) -> Result<()> {
         if files.is_empty() {
             return Ok(());
         }
         self.work(move || {
-            files.iter().try_for_each(|file| match fs::remove_file(file) {
-                Err(error) if error.kind() != ErrorKind::NotFound => Err(error).with_context(|| file.display().to_string()),
-                _ => Ok(()),
-            })
+            let mut place = None;
+            for file in &files {
+                match fs::remove_file(file) {
+                    Ok(()) => place = file.parent(),
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).with_context(|| file.display().to_string()),
+                }
+            }
+            place.map_or(Ok(()), |place| Ok(fs::File::open(place)?.sync_all()?))
         })
     }
 }

@@ -86,6 +86,8 @@ quiet vx machine wake "$sleeper" --wait
 check "that has it as soon as it is awake"               has_it "$sleeper"
 quiet vx machine stop "$two" --wait; quiet vx machine start "$two" --wait; sleep 2
 check "one that started anew has it"                     has_it "$two"
+quiet vx machine hibernate "$two" --wait; quiet vx machine stop "$two" --wait; quiet vx machine start "$two" --wait; sleep 2
+check "and one that was stopped in its sleep"            has_it "$two"
 
 make_from live-old "$point"; old=$made
 check "one that is made from the old point does not"     has_it_not "$old"
