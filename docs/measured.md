@@ -177,6 +177,6 @@ Measuring was worth it for these alone, and so was having the code read against 
 ## What was not measured
 
 - More than one host, more than 4 processors on it, more than 36 machines at a time.
-- How a machine does with the fixes in it for weeks. The longest was @@LONGEST@@.
+- How a machine does with the fixes in it for days or weeks.
 - arm64, which the engine does not support.
 - Any kernel but two that virtax has shipped.

@@ -9,7 +9,12 @@ Every dash up there is a function of the kernel that [virtax](https://github.com
 of them. The orange ones are the 865 that Hotfix replaced under a Postgres that was answering 14,000 queries a second. Its
 processors stood still for 1.3 ms, and not one connection dropped.
 
-**[Watch the film, 1:55](@@FILM@@)** · [How it works](docs/design.md) · [What was measured](docs/measured.md)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/roll-dark.gif">
+  <img alt="hotfix roll fixes/: a rehearsal on a copy, then six machines with 232 fixes in force, one after the other, while Postgres goes on answering." src="docs/pictures/roll-light.gif">
+</picture>
+
+[Run it](#run-it) · [How it works](docs/design.md) · [What was measured](docs/measured.md)
 
 ## Why
 
@@ -20,6 +25,8 @@ with the bug, months later if need be. So does every machine that is made from a
 Hotfix takes the commit that fixes the bug and builds the new code for exactly the kernel that is running. It tries that on a
 copy of one of your machines. Then it swaps the functions in memory, a few machines at a time. For one fix, a machine
 typically stands still for less than a tenth of a millisecond.
+
+A fix is made from a commit, with one command:
 
 ```console
 $ hotfix forge keyctl 5e6bf97cb --probe probes/keyctl -o fixes/
@@ -34,16 +41,6 @@ keyctl  hf_1ac51c6ff4716d24  for Linux 6.18.66, build 56a908eb5adcb0a3f680997d52
   security/keys/keyctl_pkey.c  keyctl_pkey_verify at 0xffffffff818283f0, 283 bytes, now 285
   brings its own test
 forged fixes/keyctl-56a908eb5adc.hotfix in 6.4 s
-
-$ hotfix roll fixes/
-rehearsal of 1 on a copy of mch_58ddb0c417a0b0988d2b, kernel 56a908eb5adc: went well  (1585 ms)
-mch_b4f9cfb80a63ae945a8e  postgres             1 in force, stood still for 74 us  (48 ms)
-mch_1cfd96ddc1b1fc9ac95b  client               1 in force, stood still for 101 us  (29 ms)
-mch_99d1ee19cf74b49c29a3  jobs                 1 in force, stood still for 123 us  (36 ms)
-mch_8ee2619c23daea9957d7  api                  1 in force, stood still for 316 us  (51 ms)
-mch_007903e17278f23143f4  web                  1 in force, stood still for 64 us  (33 ms)
-mch_58ddb0c417a0b0988d2b  sleeper              hibernated, and will be as wanted once it wakes  (12 ms)
-5 as wanted, 1 ready for when they wake
 ```
 
 ## What is new here
@@ -96,12 +93,13 @@ A Postgres that 8 clients keep busy, five rounds of each:
 | the slowest answer | 28 ms | **28 ms** | |
 | longest without a new connection | 100 ms | **120 ms** | 3,350 ms |
 
-How long a machine stands still, on 6 machines, over and over:
+How long a machine stands still, measured on 6 machines over and over:
 
 | | median | most |
 |---|---:|---:|
 | one fix | **0.07 ms** | 4.1 ms |
 | all 232 at once, 865 functions | **1.0 ms** | 2.5 ms |
+| all 232 at once, on a host kept busy by the database | **1.8 ms** | 15.5 ms |
 
 It is not free. Getting 232 fixes ready takes processor time, and in those 20 seconds the database gave 19 % fewer answers.
 [What was measured](docs/measured.md) has the rest, what the numbers do not say, and how to get them again.
