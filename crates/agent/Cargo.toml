@@ -17,10 +17,6 @@ path = "src/main.rs"
 required-features = ["service"]
 
 [[example]]
-name = "by-hand"
-required-features = ["service"]
-
-[[example]]
 name = "turns"
 required-features = ["service"]
 

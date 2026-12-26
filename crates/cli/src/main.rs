@@ -28,7 +28,7 @@ const ENDS: &str = "Ends with 0 if every machine is as wanted, or will be once i
 
 #[derive(Subcommand)]
 enum Command {
-    /// Make the key that fixes are signed with
+    /// Print the public half of the key that fixes are signed with, and make one first if there is none
     Key,
     /// Make a fix out of changes to Linux, or say why it cannot be one
     Forge(ForgeArgs),
@@ -139,7 +139,7 @@ struct WantedArgs {
 
 fn run(command: Command) -> Result<ExitCode> {
     match command {
-        Command::Key => keys::make(),
+        Command::Key => keys::show(),
         Command::Forge(args) => forge::forge(&args),
         Command::Show { file } => forge::show(&file),
         Command::Roll { wanted, soak, wake, unrehearsed, undo_all } => {

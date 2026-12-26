@@ -1,12 +1,12 @@
 //! The key that fixes are signed with, in the user's own configuration.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use hotfix_fix::{Key, hex};
 
 fn file() -> Result<PathBuf> {
@@ -24,17 +24,21 @@ pub fn read() -> Result<Key> {
     Key::read(&text)
 }
 
-pub fn make() -> Result<ExitCode> {
+/// Prints the public half of the key, which is made first if there is none.
+pub fn show() -> Result<ExitCode> {
     let file = file()?;
+    if !file.try_exists()? {
+        make(&file)?;
+        eprintln!("made the key {}; here is its public half, which is what machines are told to trust", file.display());
+    }
+    println!("{}", read()?.public());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn make(file: &Path) -> Result<()> {
     fs::create_dir_all(file.parent().context("a key is kept in a directory")?)?;
     let mut secret = [0; 32];
     std::io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut secret)?;
-    match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file) {
-        Ok(mut new) => writeln!(new, "{}", hex(&secret))?,
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => bail!("there is a key at {} already", file.display()),
-        Err(error) => return Err(error).with_context(|| file.display().to_string()),
-    }
-    println!("{}", Key::from_bytes(secret).public());
-    eprintln!("made the key {}; above is its public half, which is what machines are told to trust", file.display());
-    Ok(ExitCode::SUCCESS)
+    let mut new = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(file)?;
+    Ok(writeln!(new, "{}", hex(&secret))?)
 }

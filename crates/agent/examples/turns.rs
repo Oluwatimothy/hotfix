@@ -1,28 +1,36 @@
-//! `turns MILLISECONDS FILE…`: what a kernel makes of many fixes. Each is put in, left in for so long, and taken out;
-//! then all that change different functions are put in one after the other until they are in together, and in the end
-//! they are all taken out in one instant. Run it beside `tests/guest/work.c`. For trying the engine without virtax.
+//! `turns KEY SECONDS FILE…`: what a kernel makes of many fixes, which KEY has to have signed. Each is put in and taken out
+//! again. Then all that change different functions are put in one after the other, until they are in together. Then all of
+//! them go out in one instant and in again in another, over and over for so many seconds. It ends at the first sign that
+//! the kernel is hurt. `tests/cluster/torture.sh` runs it beside `tests/guest/work.c`, which checks what the kernel answers.
 
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use hotfix_agent::{engine, kernel};
-use hotfix_fix::{Fix, Key, Manifest};
+use hotfix_fix::{Fix, Manifest, Trust};
 
+/// The longest that the engine looks for an instant at which nobody is in the way.
 const WAIT: Duration = Duration::from_secs(5);
+/// How long a fix that is tried alone stays in.
+const STAYS: Duration = Duration::from_millis(20);
+/// Examples of what could not be done that are shown. All are counted.
+const SHOWN: usize = 5;
 
 /// The kernel's flags for what should never be: a bad page, a fault survived, a warning, a hung processor.
-fn hurt() -> Result<u64> {
+fn is_hurt() -> Result<bool> {
     let tainted = std::fs::read_to_string("/proc/sys/kernel/tainted")?.trim().parse::<u64>()?;
-    Ok(tainted & (1 << 5 | 1 << 7 | 1 << 9 | 1 << 14))
+    Ok(tainted & (1 << 5 | 1 << 7 | 1 << 9 | 1 << 14) != 0)
 }
 
 #[derive(Default)]
 struct Turns {
     stopped: Vec<Duration>,
-    wrong: usize,
+    came_by: u64,
+    not_made: usize,
+    all_not_made: usize,
 }
 
 impl Turns {
@@ -31,81 +39,86 @@ impl Turns {
         let state = engine::switch(on, off, WAIT)?;
         let last = state.last.unwrap_or_default();
         let is = |id: &&str| state.fixes.iter().find(|fix| fix.id == **id).is_some_and(engine::Fix::in_force);
-        let right = last.result == 0 && on.iter().all(is) && !off.iter().any(is);
-        if right {
+        let is_so = last.result == 0 && on.iter().all(is) && !off.iter().any(is);
+        if is_so {
             self.stopped.push(last.stopped);
+            self.came_by += u64::from(last.came_by);
         } else {
-            self.wrong += 1;
-            println!("NOT {what}: {} {} {:?}", last.result, last.why, last.inside);
+            self.not_made += 1;
+            self.all_not_made += 1;
+            if self.not_made <= SHOWN {
+                println!("NOT MADE  {what}: {} {} {:?}", last.result, last.why, last.inside);
+            }
         }
-        if hurt()? != 0 {
-            println!("the kernel is hurt since {what}");
-            anyhow::bail!("stopped there");
-        }
-        Ok(right)
+        ensure!(!is_hurt()?, "the kernel is hurt since {what}");
+        Ok(is_so)
     }
 
+    /// Says how the turns since the last sum went.
     fn sum(&mut self, what: &str) {
         self.stopped.sort();
-        let at = |part: usize| {
-            self.stopped.get((self.stopped.len() * part / 100).min(self.stopped.len().max(1) - 1)).copied().unwrap_or_default()
-        };
+        let at = |part: usize| self.stopped.get(self.stopped.len().saturating_sub(1) * part / 100).copied().unwrap_or_default();
         println!(
-            "{what}: {} moves, stood still p50 {:?}, p99 {:?}, most {:?}; {} not made",
+            "{what}: {} moves, {} not made; the processors stood still for {:?} (median), {:?} (90 %), {:?} (most); {} interrupts \
+             in half-written code",
             self.stopped.len(),
+            self.not_made,
             at(50),
-            at(99),
+            at(90),
             at(100),
-            self.wrong
+            self.came_by
         );
-        *self = Self::default();
+        *self = Self { all_not_made: self.all_not_made, ..Self::default() };
     }
+}
+
+fn load(files: impl Iterator<Item = String>, trust: &Trust) -> Result<Vec<Manifest>> {
+    let running = kernel::running()?;
+    files
+        .map(|file| {
+            let Fix { manifest, engine, code, .. } = Fix::open(&std::fs::read(&file)?, trust).with_context(|| file.clone())?;
+            ensure!(manifest.kernel == running, "{file} is for another kernel than {running:?}");
+            let slide = kernel::text()?.wrapping_sub(manifest.text);
+            if !engine::there() {
+                kernel::load(&manifest.engine, engine, slide).context("the engine")?;
+            }
+            kernel::load(&manifest.code, code, slide).with_context(|| file.clone())?;
+            Ok(manifest)
+        })
+        .collect()
 }
 
 fn main() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
-    let stays = Duration::from_millis(args.next().context("for how long?")?.parse()?);
-    let running = kernel::running()?;
-    let mut fixes = Vec::<Manifest>::new();
-    for file in args {
-        let fix = Fix::open(&std::fs::read(&file)?, &Key::from_bytes([7; 32]).trust()).with_context(|| file.clone())?;
-        anyhow::ensure!(fix.manifest.kernel == running, "{file} is for another kernel than {running:?}");
-        let slide = kernel::text()?.wrapping_sub(fix.manifest.text);
-        if !engine::there() {
-            kernel::load(&fix.manifest.engine, fix.engine, slide).context("the engine")?;
-        }
-        match kernel::load(&fix.manifest.code, fix.code, slide) {
-            Ok(()) => fixes.push(fix.manifest),
-            Err(error) => println!("NOT loaded {file}: {error:#}"),
-        }
-    }
-    println!("{} fixes loaded", fixes.len());
+    let (Some(key), Some(seconds)) = (args.next(), args.next()) else { bail!("turns KEY SECONDS FILE…") };
+    let (trust, long) = (Trust::read([key.as_str()])?, Duration::from_secs(seconds.parse()?));
+    let fixes = load(args, &trust)?;
+    let mut turns = Turns::default();
 
-    let (mut turns, mut wrong) = (Turns::default(), 0);
     for fix in &fixes {
-        if turns.turn(&[&fix.id], &[], &format!("{} on", fix.name))? {
-            sleep(stays);
-            turns.turn(&[], &[&fix.id], &format!("{} off", fix.name))?;
+        if turns.turn(&[&fix.id], &[], &format!("{} in", fix.name))? {
+            sleep(STAYS);
+            turns.turn(&[], &[&fix.id], &format!("{} out", fix.name))?;
         }
     }
-    wrong += turns.wrong;
-    turns.sum("one at a time");
+    turns.sum(&format!("each of {} fixes by itself", fixes.len()));
 
     let (mut taken, mut together) = (BTreeSet::new(), Vec::new());
     for fix in &fixes {
-        if fix.functions.iter().all(|function| !taken.contains(&function.address)) {
-            taken.extend(fix.functions.iter().map(|function| function.address));
-            if turns.turn(&[&fix.id], &[], &format!("{} on with {} others", fix.name, together.len()))? {
-                together.push(fix.id.as_str());
-            }
+        let its = fix.functions.iter().map(|function| function.address).collect::<BTreeSet<_>>();
+        if its.is_disjoint(&taken) && turns.turn(&[&fix.id], &[], &format!("{} in, beside {}", fix.name, together.len()))? {
+            taken.extend(its);
+            together.push(fix.id.as_str());
         }
     }
-    wrong += turns.wrong;
-    turns.sum("one after the other");
-    sleep(Duration::from_secs(2));
-    println!("{} fixes of {} functions are in force together", together.len(), taken.len());
-    turns.turn(&[], &together, "all off")?;
-    wrong += turns.wrong;
-    turns.sum("all of them out");
-    Ok(if wrong == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    turns.sum(&format!("one after the other until {} with {} functions are in together", together.len(), taken.len()));
+
+    let begun = Instant::now();
+    while begun.elapsed() < long {
+        turns.turn(&[], &together, "all out")?;
+        turns.turn(&together, &[], "all in")?;
+    }
+    turns.turn(&[], &together, "all out")?;
+    turns.sum("all of them in one instant");
+    Ok(if turns.all_not_made == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

@@ -52,6 +52,8 @@ pub struct Move {
     /// How many tasks that were in the way were kept from going back in, and for how long.
     pub kept: u32,
     pub kept_for: Duration,
+    /// How many interrupts that cannot be held off came by just where code was being written, and were sent on.
+    pub came_by: u32,
     /// Whether tasks that slept in there were woken for it.
     pub woke: bool,
     pub why: String,
@@ -98,6 +100,7 @@ fn moved(text: &str) -> Result<Move> {
             "tries" => moved.tries = value.parse()?,
             "kept" => moved.kept = value.parse()?,
             "kept_ns" => moved.kept_for = Duration::from_nanos(value.parse()?),
+            "came_by" => moved.came_by = value.parse()?,
             "woke" => moved.woke = value != "0",
             _ => {}
         }
@@ -164,14 +167,14 @@ mod tests {
     #[test]
     fn reads_what_the_engine_says() -> Result<()> {
         let text = "engine 1\n\
-            last -16 stopped_ns=41250 tasks=93 walked=2 tries=7 kept=1 kept_ns=900 woke=1\n\
+            last -16 stopped_ns=41250 tasks=93 walked=2 tries=7 kept=1 kept_ns=900 woke=1 came_by=3\n\
             why tasks are inside the functions to be changed\n\
             inside 311 keyctl_pkey_query+0x41/0x130 some program\n\
             fix hf_1 on\nfunc a on\nfunc b lost\nfix hf_2 off\nfunc c off\n";
         let state = read(text)?.context("it is not at work")?;
         let last = state.last.context("it was asked before")?;
         assert_eq!(state.engine, OURS);
-        assert_eq!((last.result, last.stopped, last.woke), (-16, Duration::from_nanos(41250), true));
+        assert_eq!((last.result, last.stopped, last.woke, last.came_by), (-16, Duration::from_nanos(41250), true, 3));
         assert_eq!(last.inside, ["311 keyctl_pkey_query+0x41/0x130 some program"]);
         assert!(!state.fixes[0].in_force(), "one of its functions was lost");
         assert!(!state.fixes[1].in_force(), "it is off");

@@ -2,6 +2,7 @@
 /*
  * samples SECONDS CYCLES: has every processor interrupted by its performance counter each so many cycles, in a way that
  * nothing in the kernel can hold off, and says how much was sampled. For changing the code that such an interrupt runs.
+ * SIGTERM has it end sooner.
  * Below some 50,000 cycles there may be no time left for anything else.
  */
 #include <linux/perf_event.h>
@@ -12,6 +13,14 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+
+static volatile sig_atomic_t over;
+
+static void end(int signal)
+{
+	(void)signal;
+	over = 1;
+}
 
 int main(int argc, char **argv)
 {
@@ -26,8 +35,11 @@ int main(int argc, char **argv)
 	};
 	struct perf_event_mmap_page *rings[256];
 	unsigned long long all = 0, seen[256] = {0};
-	time_t end = time(NULL) + until;
+	time_t last = time(NULL) + until;
 
+	/* What it starts is ended with it, and nobody else is. */
+	setpgid(0, 0);
+	signal(SIGTERM, end);
 	for (int cpu = 0; cpu < cpus && cpu < 256; cpu++) {
 		int event = syscall(SYS_perf_event_open, &attr, -1, cpu, -1, 0);
 
@@ -40,11 +52,13 @@ int main(int argc, char **argv)
 			perror("no ring");
 			return 1;
 		}
-		if (!fork())
+		if (!fork()) {
+			signal(SIGTERM, SIG_DFL);
 			for (;;)
 				;
+		}
 	}
-	while (time(NULL) < end) {
+	while (!over && time(NULL) < last) {
 		usleep(2000);
 		for (int cpu = 0; cpu < cpus && cpu < 256; cpu++) {
 			unsigned long long head = __atomic_load_n(&rings[cpu]->data_head, __ATOMIC_ACQUIRE);

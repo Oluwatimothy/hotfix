@@ -3,7 +3,8 @@
  * Keeps much of a kernel busy at once and checks every answer it gets: processes, pipes, files, memory, sockets of
  * several kinds, timers, keys. Whatever a fix breaks should show here as a wrong answer, and not only as a crash.
  *
- * work SECONDS: says how many rounds each kind of work made, and exits with 1 if any answer was wrong.
+ * work SECONDS: says how many rounds each kind of work made, and exits with 1 if any answer was wrong. SIGTERM has it end
+ * sooner.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -12,6 +13,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,6 +118,36 @@ static int pipes(unsigned seed)
 
 	CHECK("pipe", !pipe2(ends, O_CLOEXEC));
 	CHECK("pipe", through(ends[1], ends[0], seed));
+	close(ends[0]);
+	close(ends[1]);
+	return 1;
+}
+
+/* Sleeps where fixes of pipe.patch and vfork.patch go: in a read, which can be woken and has to go on as if it had not
+ * been, and in a vfork, which cannot. */
+static int asleep(unsigned seed)
+{
+	struct timespec moment = { .tv_nsec = 1000000 * (1 + seed % 20) };
+	int ends[2], status;
+	char got = 0;
+	pid_t pid;
+
+	if (seed & 1) {
+		pid = vfork();
+		if (!pid) {
+			syscall(SYS_nanosleep, &moment, 0);
+			_exit(9);
+		}
+		CHECK("asleep", pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 9);
+		return 1;
+	}
+	CHECK("asleep", !pipe2(ends, O_CLOEXEC) && (pid = fork()) >= 0);
+	if (!pid) {
+		nanosleep(&moment, 0);
+		_exit(write(ends[1], "z", 1) != 1);
+	}
+	CHECK("asleep", read(ends[0], &got, 1) == 1 && got == 'z');
+	CHECK("asleep", waitpid(pid, &status, 0) == pid && !status);
 	close(ends[0]);
 	close(ends[1]);
 	return 1;
@@ -336,7 +368,7 @@ static const struct kind {
 } kinds[] = {
 	{ "process", processes }, { "pipe", pipes }, { "disk", disk },	   { "tmpfs", tmpfs },	   { "memory", memory },
 	{ "tcp", tcp },		  { "tcp6", tcp6 },  { "udp", udp },	   { "unix", local },	   { "wait", waits },
-	{ "inotify", watched },	  { "key", keys },   { "proc", looks },
+	{ "inotify", watched },	  { "key", keys },   { "proc", looks },	   { "asleep", asleep },
 };
 #define KINDS (sizeof(kinds) / sizeof(*kinds))
 
@@ -352,12 +384,18 @@ static void *worker(void *which)
 	return 0;
 }
 
+static void wake(int signal)
+{
+	(void)signal;
+}
+
 int main(int argc, char **argv)
 {
 	pthread_t threads[2 * KINDS];
 
 	if (argc > 1 && !strcmp(argv[1], "exit"))
 		return 7;
+	signal(SIGTERM, wake);
 	for (size_t i = 0; i < 2 * KINDS; i++)
 		pthread_create(&threads[i], 0, worker, (void *)i);
 	sleep(argc > 1 ? atoi(argv[1]) : 5);
