@@ -245,7 +245,7 @@ impl Keeper {
         let named = named.iter().map(|(name, file)| (&**name, *file)).collect::<Vec<_>>();
         /* The order comes after the files that it takes, so that it is never there without them. */
         let kept = self.keep(&named).and_then(|()| self.keep(&[(ORDER_FILE, &self.order.encode_to_vec())]));
-        self.unkept = match kept {
+        let unkept = match kept {
             Ok(()) => {
                 self.tidy();
                 if std::mem::take(&mut self.laid_ready) {
@@ -253,17 +253,24 @@ impl Keeper {
                 }
                 String::new()
             }
-            /* The kernel is fixed all the same. Only the next one that starts will have to be told. */
-            Err(error) => format!("the order cannot be kept in {}: {error:#}", self.place.display()),
+            /* The kernel is fixed all the same. Only the next one that starts will have to be told, unless there is room
+             * before that. */
+            Err(error) => {
+                self.unsaved = Some(files);
+                format!("the order cannot be kept in {}: {error:#}", self.place.display())
+            }
         };
-        if !self.unkept.is_empty() {
-            say(&self.unkept);
+        if !unkept.is_empty() && unkept != self.unkept {
+            say(&unkept);
         }
+        self.unkept = unkept;
     }
 
-    /// Takes the files of fixes that are of no use any more off the machine's disk.
-    fn tidy(&self) {
+    /// Takes the fixes that are of no use any more off the machine's disk, and from here as well. Nobody brings a fix again
+    /// that is said to be here, and one that is only here is not there when the machine starts anew.
+    fn tidy(&mut self) {
         let Some(needed) = self.needed() else { return };
+        self.fixes.retain(|id, _| needed.contains(id));
         for entry in fs::read_dir(&self.place).into_iter().flatten().flatten() {
             let path = entry.path();
             let is_fix = path.extension().is_some_and(|extension| extension == "hotfix");
@@ -695,6 +702,12 @@ mod tests {
         let mut again = on(&place, kernel("aa"), String::new());
         again.configure(&config(&key))?;
         assert_eq!((again.order.number, again.lacks()), (5, vec![]));
+        /* Nothing is lost if there is room later on. */
+        fs::remove_dir(place.path().join("kept/.hf_2.hotfix.new"))?;
+        assert!(keeper.report().unkept.is_empty());
+        let mut again = on(&place, kernel("aa"), String::new());
+        again.configure(&config(&key))?;
+        assert_eq!((again.order.number, again.lacks()), (6, vec![]));
         Ok(())
     }
 
@@ -719,13 +732,14 @@ mod tests {
         Ok(())
     }
 
+    fn runs_the_first() -> Result<Option<engine::State>> {
+        let fixes = vec![engine::Fix { id: "hf_1".into(), on: true, functions: vec![] }];
+        Ok(Some(engine::State { fixes, ..engine::State::default() }))
+    }
+
     #[test]
     fn what_the_kernel_still_runs_stays_at_hand() -> Result<()> {
         let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
-        fn runs_the_first() -> Result<Option<engine::State>> {
-            let fixes = vec![engine::Fix { id: "hf_1".into(), on: true, functions: vec![] }];
-            Ok(Some(engine::State { fixes, ..engine::State::default() }))
-        }
         let there = |id: &str| place.path().join(format!("kept/{id}.hotfix")).exists();
         let mut keeper = on(&place, kernel("aa"), "1".into());
         keeper.configure(&config(&key))?;
@@ -739,6 +753,28 @@ mod tests {
         keeper.look = || bail!("it has been at work for too long");
         told(&mut keeper, order(8, &[], vec![]))?;
         assert!(there("hf_1"), "nobody knows whether the kernel runs it");
+        Ok(())
+    }
+
+    #[test]
+    fn what_was_taken_back_has_to_be_brought_again() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let mut keeper = on(&place, kernel("aa"), "1".into());
+        keeper.configure(&config(&key))?;
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        /* It is in force as it is taken back, and out by the time that this is on the disk. */
+        keeper.look = runs_the_first;
+        keeper.take(order(6, &[], Vec::new()))?;
+        assert!(keeper.fixes.contains_key("hf_1"));
+        keeper.look = || Ok(None);
+        keeper.save();
+        assert!(!place.path().join("kept/hf_1.hotfix").exists());
+        told(&mut keeper, order(7, &[("hf_1", "aa")], Vec::new()))?;
+        assert_eq!(keeper.report().lacks, ["hf_1"], "or the machine would start anew without it");
+        told(&mut keeper, order(8, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        let mut again = on(&place, kernel("aa"), "2".into());
+        again.configure(&config(&key))?;
+        assert!(again.lacks().is_empty());
         Ok(())
     }
 

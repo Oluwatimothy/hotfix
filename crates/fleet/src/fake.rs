@@ -37,6 +37,8 @@ pub enum Does {
     Crash,
     /// It goes down before the agent has written down what it was told.
     CrashUnnoted,
+    /// It goes down as the fix is taken back, and the agent has written that down or not.
+    CrashAsItGoes(bool),
     /// It warns after this long.
     WarnAfter(Duration),
     /// It answers nothing any more after this long.
@@ -227,8 +229,17 @@ impl State {
         let does = |which: fn(&Does) -> bool| {
             wanted.difference(&kernel.on).any(|fix| self.what_it_does(fix, &placed.name).as_ref().is_some_and(which))
         };
+        let goes = kernel.on.difference(&wanted).find_map(|fix| match self.what_it_does(fix, &placed.name)? {
+            Does::CrashAsItGoes(is_noted) => Some(is_noted),
+            _ => None,
+        });
         let mut is_up = true;
-        if !kernel.harm.is_empty() {
+        if let Some(is_noted) = goes {
+            let harm = if is_noted { "the machine went down on it".into() } else { String::new() };
+            let order = if is_noted { kernel.order } else { before };
+            kernel = Kernel { build_id: kernel.build_id, boot: kernel.boot + 1, order, harm, ..Kernel::default() };
+            is_up = false;
+        } else if !kernel.harm.is_empty() {
             kernel.trouble = kernel.harm.clone();
         } else if does(|does| matches!(does, Does::Nothing)) {
             kernel.trouble = "a task is inside a function that changes".into();

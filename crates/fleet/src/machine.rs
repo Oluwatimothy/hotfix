@@ -145,9 +145,11 @@ impl Seen {
         self.report.as_ref().map_or(0, |report| report.order).max(order_on(&self.machine.labels))
     }
 
-    /// Why what is wanted is no good for it, if that was found.
-    fn hurt_by(&self, mark: &str) -> Option<&str> {
-        self.machine.labels.get(HURT)?.strip_prefix(mark)?.strip_prefix(": ")
+    /// Why what is wanted is no good for it, if that was found. To do without any is good for everybody, and is tried
+    /// again whatever came of it before.
+    fn hurt_by(&self, wanted: &Wanted, kernel: &str) -> Option<&str> {
+        let why = self.machine.labels.get(HURT).filter(|_| !wanted.asks_nothing_of(kernel))?;
+        why.strip_prefix(&wanted.mark(kernel))?.strip_prefix(": ")
     }
 }
 
@@ -197,7 +199,9 @@ fn takes_away(report: &Report, wanted: &Wanted) -> bool {
 
 /// How a machine whose agent has answered stands.
 fn judge(report: &Report, wanted: &Wanted) -> Standing {
-    if !report.harm.is_empty() && !takes_away(report, wanted) {
+    /* One that did not take it well to lose its last fix is without any now, and there is no more to be had. */
+    let may_harm = !wanted.asks_nothing_of(&report.build_id) && !takes_away(report, wanted);
+    if !report.harm.is_empty() && may_harm {
         Standing::Hurt(report.harm.clone())
     } else if is_right(report, wanted) {
         /* Only of what is wanted: one that does not do what it should can still be taken away. */
@@ -298,7 +302,7 @@ impl Fleet {
             done.await.unwrap_or_else(|error| Standing::Not(format!("{error:#}")))
         };
         /* One that cannot be asked now may have said so before. */
-        let hurt = seen.kernel().and_then(|kernel| seen.hurt_by(&wanted.mark(kernel)));
+        let hurt = seen.kernel().and_then(|kernel| seen.hurt_by(wanted, kernel));
         let hurt = hurt.filter(|_| seen.report.is_none() && matches!(standing, Standing::Not(_)));
         let standing = hurt.map_or(standing, |why| Standing::Hurt(why.to_owned()));
         seen.stands(standing);
@@ -351,7 +355,7 @@ impl Fleet {
         seen.not_made = wanted.not_made_for(&report.build_id);
         let mut standing = judge(&report, wanted);
         /* It may have gone down on this before the agent had written down what it was told. */
-        if let (Standing::Not(_), Some(why)) = (&standing, seen.hurt_by(&wanted.mark(&report.build_id))) {
+        if let (Standing::Not(_), Some(why)) = (&standing, seen.hurt_by(wanted, &report.build_id)) {
             standing = Standing::Hurt(why.to_owned());
         }
         if matches!(standing, Standing::Not(_)) && how.go >= Go::Tell {
@@ -516,7 +520,7 @@ impl Fleet {
         }
         seen.not_made = wanted.not_made_for(&kernel);
         let mark = wanted.mark(&kernel);
-        if let Some(why) = seen.hurt_by(&mark) {
+        if let Some(why) = seen.hurt_by(wanted, &kernel) {
             return Ok(Standing::Hurt(why.to_owned()));
         }
         let has_agent = self.has_agent(&seen.machine);

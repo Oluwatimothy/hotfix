@@ -112,16 +112,19 @@ all machines that need the same one share it.
 
 **A change is on trial for a minute.** The trial goes to the disk before the kernel is touched, together with the order
 that it is of. If the kernel warns, faults or stalls in that minute, the machine is reported as hurt. If the machine goes
-down, the agent finds the trial unfinished after the restart, and says so instead of putting the same thing in again.
+down, the agent finds the trial unfinished after the restart, and says so instead of putting the same thing in again. It
+stays with that over any number of restarts, until something else is ordered.
 
 A kernel that runs into a bug ends the thread it was working for and goes on. That thread may be the agent's, in the
 middle of a change and with all of the agent's state locked. The agent watches for that, answers that the kernel ended it,
 and starts anew.
 
-**It says little.** What a service writes goes out through the machine's serial port, one trip to the host for each
-character, and the kernel does not let go of the processor before the last one is out. One line that named 243 fixes held
-up a database for 110 ms, a hundred times as long as putting them in. No line of the agent is longer than 240 characters
-now, and the engine writes one for each change, not for each fix.
+**It says little, and never to the console.** What a service writes goes out through the machine's serial port, one trip
+to the host for each character, and the kernel does not let go of the processor before the last one is out. One line that
+named 243 fixes held up a database for 110 ms, a hundred times as long as putting them in. And a port that has stopped
+sending makes whoever writes to it wait for ever, [as was seen here](#where-virtax-got-in-the-way). So the agent writes to
+the kernel's log, which is memory (`dmesg` shows it), no line is longer than 240 characters, and there is one for each
+change, not for each fix.
 
 A fix can bring its own test, a small program that tries the fault. The agent runs it after each change. A kernel that
 has the fix in force and still fails its test is reported as hurt.
@@ -144,13 +147,16 @@ A rollout goes like this:
    of one host take turns, so that their processors do not all have to stop at once.
 4. **The sleepers** last. Their order is laid ready, or with `--wake` they are woken, changed, and put back to sleep.
 
-A machine that was hurt keeps that mark. It is only ever told to undo things, until something else is wanted.
+A machine that was hurt keeps that mark. It is only ever told to undo things, until something else is wanted. To undo
+everything is never refused, whatever came of it the last time.
 
 **Machines do not wait for a rollout.** One stops halfway through, one is removed, one that slept is woken by its user,
 one does not answer. So each is looked at once more right before its turn. One whose kernel nobody knows, for it slept
 before it was ever asked, comes last, and is told only if the waves of the kernel that it turns out to have are that far
 along. Those that do not answer are asked at the same time as each other, and nobody waits for them. A machine that is
-gone, or that its owner stops meanwhile, is no harm. One that goes down by itself soon after a change is.
+gone, or that its owner stops, starts anew or puts to sleep meanwhile, is no harm: virtax writes down how a command ended
+when it ended by itself, and nothing when somebody had the machine stop. One that goes down by itself soon after a change
+is, and so is one that is woken with its order and does not answer.
 
 `hotfix serve` follows virtax's events, so a machine that is created, woken or started again is seen to as that
 happens. **Only what has been through a whole rollout is given out that way.** While the waves are still on their way, a
@@ -182,6 +188,10 @@ it last ran. One that was stopped, started on a newer kernel and put to sleep, a
 the old kernel until it wakes. Then its agent answers for itself. `hotfix serve` hears of each of these steps, and does
 not have that gap.
 
+A machine that its owner stops *by force* within a minute of a change looks, from the inside, like one that went down on
+it. The agent takes it for that, and does without the fixes until something else is ordered. That is the safer way to be
+wrong.
+
 ## What it costs a cluster
 
 **A rollout captures one machine for each kernel.** virtax write-protects a machine's memory when it captures it, and
@@ -197,7 +207,17 @@ ms, which it does for any guest service with a wake hook, and then for the agent
 
 ## Where virtax got in the way
 
-Four things cost some time, and may be of use to whoever works on virtax. All are in 0.1.21.
+Five things cost some time, and may be of use to whoever works on virtax. All are in 0.1.21.
+
+**A serial port can fall silent for good, and hang virtax's own `init` with it.** After one hibernation, 3 of 6 machines had
+a `ttyS0` that never sent another character, with some waiting. The port of `vm-superio` 0.8 that virtax uses raises "ready
+for more" only if it is not marked as raised already (`thr_empty_interrupt()`), so if that one interrupt gets lost there is
+never another. The kernel's buffer of 4 KB then fills up, and everybody who writes to the console waits for ever. That was
+Hotfix's agent first, and then `init`, which logs there: at the next wake two of the machines ran, but could not be managed
+any more (`init does not answer yet`) until they were stopped by force. *Where the interrupt gets lost is not known.* The
+restore is suspected: the port raises it again before the processors get their state back, which includes the interrupts
+that are pending (`worker/vmm/src/vm/mod.rs`, in `set()`). But 39 more hibernations, idle and busy, did not bring it about
+again.
 
 **A machine that gets its first guest service before it runs never gets that service's files.** When a worker takes up a
 machine that sleeps or comes out of a point, it notes every service that is configured by then as given

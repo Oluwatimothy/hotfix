@@ -11,22 +11,35 @@ functions in memory. The machines stand still for @@STILL@@ and lose nothing.
 
 ```console
 $ hotfix forge keyctl 5e6bf97cb --probe probes/keyctl -o fixes/
-keyctl  hf_5e308126045ebe28  for Linux 6.18.66, build 56a908eb5adc…
+Linux 6.18.66, build 56a908eb5adcb0a3f680997d525562931722c5d0
+keyctl  hf_1ac51c6ff4716d24  for Linux 6.18.66, build 56a908eb5adcb0a3f680997d525562931722c5d0
   c14c43797637  keys: keyctl_pkey: replace BUG with return -EOPNOTSUPP  (needed for it)
   7433ef248a77  KEYS: Protect pkey method checks against type removal  (needed for it)
   5e6bf97cbe0e  KEYS: Fix asym key overflow in keyctl_pkey_verify()
+  security/keys/keyctl_pkey.c  keyctl_pkey_params_get_2 at 0xffffffff81827fe0, 347 bytes, now 501
+  security/keys/keyctl_pkey.c  keyctl_pkey_query at 0xffffffff81828150, 253 bytes, now 308
+  security/keys/keyctl_pkey.c  keyctl_pkey_e_d_s at 0xffffffff81828260, 378 bytes, now 410
+  security/keys/keyctl_pkey.c  keyctl_pkey_verify at 0xffffffff818283f0, 283 bytes, now 285
   brings its own test
+forged fixes/keyctl-56a908eb5adc.hotfix in 6.4 s
 
 $ hotfix roll fixes/
-@@ROLL@@
+rehearsal of 1 on a copy of mch_58ddb0c417a0b0988d2b, kernel 56a908eb5adc: went well  (1585 ms)
+mch_b4f9cfb80a63ae945a8e  postgres             1 in force, stood still for 74 us  (48 ms)
+mch_1cfd96ddc1b1fc9ac95b  client               1 in force, stood still for 101 us  (29 ms)
+mch_99d1ee19cf74b49c29a3  jobs                 1 in force, stood still for 123 us  (36 ms)
+mch_8ee2619c23daea9957d7  api                  1 in force, stood still for 316 us  (51 ms)
+mch_007903e17278f23143f4  web                  1 in force, stood still for 64 us  (33 ms)
+mch_58ddb0c417a0b0988d2b  sleeper              hibernated, and will be as wanted once it wakes  (12 ms)
+5 as wanted, 1 ready for when they wake
 ```
 
 ## What is new here
 
 - **Live patching for a kernel that has no support for it.** virtax's guest kernel is built without the function tracer
-  that livepatch needs. Hotfix has an engine of its own, in one kernel module of some 840 lines.
-- **From an upstream commit to a signed fix, with nothing done by hand.** Of the @@IN@@ commits between Linux 6.18.66 and
-  6.18.71 that change code in virtax's kernel, it makes a working fix of @@FORGED@@. Every one of the others is refused,
+  that livepatch needs. Hotfix has an engine of its own, in one kernel module of about a thousand lines.
+- **From an upstream commit to a signed fix, with nothing done by hand.** Of the 764 commits between Linux 6.18.66 and
+  6.18.71 that change code in virtax's kernel, it makes a fix of 612. Every one of the others is refused,
   with the reason.
 - **It rehearses on a copy of the real thing.** Before any machine is touched, one is captured with its memory, and the
   copy goes through it all on a network that nothing leaves. Only virtax makes that cheap enough to do every time.
@@ -40,14 +53,14 @@ came about, and how to get it again.
 
 ## What was measured
 
-On one host with 4 processors and 16 GB, running virtax 0.1.21 and its own guest kernel.
+On one host with 4 processors and 16 GB, running all of virtax 0.1.21 and its own guest kernel.
 
 @@TABLE@@
 
 ## Run it
 
 You need a virtax cluster (one host with `virtax-install up` will do), the API key for it, and a Linux machine with
-docker, git, Rust, the target `x86_64-unknown-linux-musl`, and what a kernel is built with.
+docker, git, musl-gcc, Rust, the target `x86_64-unknown-linux-musl`, and what a kernel is built with.
 
 ```sh
 cargo install --path crates/cli                      # the command, hotfix
@@ -64,11 +77,15 @@ Then make a fix, look at it, and have the cluster take it:
 
 ```sh
 mkdir fixes
-hotfix forge keyctl 5e6bf97cb -o fixes/              # a commit of the stable branch, or files with patches
+musl-gcc -Os -static -s -o probes/keyctl probes/keyctl.c    # tells a kernel that has the fix from one that needs it
+hotfix forge keyctl 5e6bf97cb --probe probes/keyctl -o fixes/    # a commit of the stable branch, or files with patches
 hotfix show fixes/keyctl-*.hotfix
 hotfix status fixes/                                 # how every machine stands; changes nothing
 hotfix roll fixes/                                   # rehearse, then roll out in waves
 ```
+
+`hotfix` rolls out to every machine that your API key can see. `tests/cluster/live.sh` tries all of this on a cluster with
+nothing else on it, with fixes that are right and fixes that are wrong, and asks the kernels themselves what is in force.
 
 To undo it, take the file away and roll again. `hotfix serve fixes/` keeps the cluster that way from then on and shows it
 on http://127.0.0.1:7475. `hotfix bake fixes/` makes new points of the old ones.

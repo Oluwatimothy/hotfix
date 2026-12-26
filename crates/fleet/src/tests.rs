@@ -353,6 +353,23 @@ async fn one_that_went_down_and_does_not_know_of_it_is_hurt() -> Result<()> {
 }
 
 #[tokio::test]
+async fn an_undo_that_one_machine_did_not_take_well_can_be_done_again() -> Result<()> {
+    for is_noted in [false, true] {
+        let (fake, fleet) = Fake::start().await;
+        let a = many(&fake, "a", "aa", 6);
+        assert_eq!(roll(&fleet, &one()).await?.0.right, 6);
+        fake.goes(&a[5], Phase::Hibernated);
+        fake.fix("hf_a", "a-00", Does::CrashAsItGoes(is_noted));
+        let (rolled, ..) = roll(&fleet, &Wanted::default()).await?;
+        assert_eq!(rolled.hurt, 1, "and nobody else is told");
+        let (rolled, last, _) = roll(&fleet, &Wanted::default()).await?;
+        assert_eq!((rolled.right + rolled.ready, rolled.hurt), (6, 0), "{last:?}");
+        assert!(a[..5].iter().all(|id| fake.has(id).is_empty()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_sleeper_that_does_not_get_through_its_wake_ends_the_rollout() -> Result<()> {
     for has_its_order in [false, true] {
         let (fake, fleet) = Fake::start().await;
