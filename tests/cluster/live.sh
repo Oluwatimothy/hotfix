@@ -67,7 +67,7 @@ check "no machine has it"                                all has_it_not "$one" "
 
 quiet vx machine hibernate "$sleeper" --wait
 check "it is rolled out while one machine sleeps"        rolls "$place/pipe"
-check "which is said to be ready"                        says '1 ready'
+check "which is said to be ready"                        says "$sleeper.*once it wakes"
 quiet vx machine wake "$sleeper" --wait
 check "that has it as soon as it is awake"               has_it "$sleeper"
 quiet vx machine stop "$two" --wait; quiet vx machine start "$two" --wait; sleep 2
@@ -99,6 +99,18 @@ untouched() { [ "$1" = "$first" ] || has_it "$1"; }
 check "and all others as they were"                      all untouched "${machines[@]}"
 check "that one is mended"                               rolls "$place/pipe"
 check "every machine has the right fix again"            all has_it "${machines[@]}"
+
+# Harm may take its time: now the first one is hurt only while the four after it are watched, and one is still to come.
+hotfix roll "$place/later" --soak 4000 > "$place/rolled" 2>&1 & rolling=$!
+until [ "$(grep -c 'in force' "$place/rolled")" -ge 2 ]; do kill -0 $rolling; sleep .05; done
+first=$(grep 'in force' "$place/rolled" | one mch); sleep 1
+inside "$first" dd if=/dev/zero of=/dev/null bs=4243 count=1 > /dev/null || true
+not_told() { local machine; for machine in "$@"; do grep -q "$machine.*in force" "$place/rolled" || echo "$machine"; done; }
+as_they_were() { [ $# -gt 0 ] && all has_it "$@"; }
+check "a rollout ends for one of a wave before as well"  eval "! wait $rolling"
+check "and those still to come are as they were"         as_they_were $(not_told "${machines[@]}")
+check "all are mended"                                   rolls "$place/pipe"
+check "every machine has the right fix once more"        all has_it "${machines[@]}"
 runs_on() { [ "$(since "$1")" -ge "${before[$1]}" ]; }
 check "and none of them had to start anew"               all runs_on "${machines[@]}"
 
@@ -107,19 +119,20 @@ check "no machine has it"                                all has_it_not "${machi
 
 # And now a directory that is kept to, with the next change coming while the last one is still watched.
 until_so() { local end=$((SECONDS + $1)); shift; until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep .1; done; }
-changed_one() { for first in "${machines[@]}"; do has_it "$first" || return 0; done; return 1; }
+changed_one() { for first in "${everyone[@]}"; do has_it "$first" || return 0; done; return 1; }
 mkdir "$place/kept"; cp "$place"/pipe/* "$place/kept"
 hotfix serve "$place/kept" --listen 127.0.0.1:0 --soak 5000 > "$place/served" 2>&1 & serving=$!
-check "the keeper has it on every machine"               until_so 60 all has_it "${machines[@]}"
+mapfile -t everyone < <(vx machine list | awk '/ running / { print $1 }')
+check "the keeper has it on every machine"               until_so 60 all has_it "${everyone[@]}"
 cp "$place"/later/* "$place/kept"; rm "$place"/kept/pipe*
 check "it goes on to the next, one machine first"        until_so 30 changed_one
 sleep 2.5
-check "and to no other for as long as that is watched"   all untouched "${machines[@]}"
+check "and to no other for as long as that is watched"   all untouched "${everyone[@]}"
 inside "$first" dd if=/dev/zero of=/dev/null bs=4243 count=1 > /dev/null || true
 sleep 6
-check "nor once that one is hurt"                        all untouched "${machines[@]}"
+check "nor once that one is hurt"                        all untouched "${everyone[@]}"
 cp "$place"/pipe/* "$place/kept"; rm "$place"/kept/later*
-check "it has the right one back on all of them"         until_so 60 all has_it "${machines[@]}"
+check "it has the right one back on all of them"         until_so 60 all has_it "${everyone[@]}"
 check "and none of them had to start anew"               all runs_on "${machines[@]}"
 kill $serving; wait $serving 2> /dev/null || true
 check "it is taken back"                                 rolls "$place/none" --undo-all

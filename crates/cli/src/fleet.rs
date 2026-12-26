@@ -99,8 +99,8 @@ fn printing() -> (mpsc::Sender<Said>, tokio::task::JoinHandle<()>) {
             match &said {
                 Said::Rehearsed(rehearsed) => println!("{}", rehearsal(rehearsed)),
                 Said::Seen(seen) => println!("{}", line(seen)),
-                /* They are counted at the end. */
-                Said::Spared(_) => {}
+                /* What becomes of the first is still to come, and the others are counted at the end. */
+                Said::Found(_) | Said::Spared(_) => {}
             }
         }
     });

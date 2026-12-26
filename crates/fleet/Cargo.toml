@@ -21,8 +21,13 @@ virtax-client.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+axum = { workspace = true, features = ["http2"] }
+bytes.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "test-util"] }
+tokio-stream = { workspace = true, features = ["sync"] }
+virtax-cluster-proto.workspace = true
+virtax-machine.workspace = true
 
 [lints]
 workspace = true

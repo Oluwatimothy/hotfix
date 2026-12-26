@@ -80,6 +80,12 @@ impl Wanted {
         self.0.iter().filter(move |one| one.manifest.needless.is_none() && is_one(&one.manifest.kernel.build_id))
     }
 
+    /// Whether a machine with this kernel is to have nothing of ours.
+    #[must_use]
+    pub fn asks_nothing_of(&self, build_id: &str) -> bool {
+        self.for_kernel(build_id).next().is_none()
+    }
+
     /// The build ids of the kernels that there is anything for.
     #[must_use]
     pub fn kernels(&self) -> BTreeSet<&str> {
@@ -103,7 +109,7 @@ impl Wanted {
         mark(self.for_kernel(build_id))
     }
 
-    /// The same of the fixes for all kernels.
+    /// The same of all of the fixes together.
     #[must_use]
     pub fn mark_of_all(&self) -> String {
         mark(self.for_kernels(|_| true))
@@ -142,9 +148,16 @@ mod tests {
     use super::*;
 
     impl Wanted {
-        /// For the tests of others: fixes of these ids for these kernels.
+        /// For the tests of others: fixes of these ids for these kernels. The first ones of all kernels are of the same
+        /// name, and so are the second ones.
         pub fn of_ids(fixes: &[(&str, &str)]) -> Self {
-            Self::of((0u64..).zip(fixes).map(|(at, (id, build_id))| one(id, id, build_id, at)).collect()).expect("they differ")
+            let mut names = BTreeMap::<_, usize>::new();
+            let fixes = (0u64..).zip(fixes).map(|(at, (id, build_id))| {
+                let count = names.entry(build_id).or_default();
+                *count += 1;
+                one(id, &format!("fix {count}"), build_id, at)
+            });
+            Self::of(fixes.collect()).expect("they differ")
         }
     }
 

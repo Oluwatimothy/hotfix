@@ -2,11 +2,15 @@
 
 mod agent;
 mod copy;
+#[cfg(test)]
+mod fake;
 pub mod keep;
 pub mod machine;
 mod orders;
 mod rehearse;
 mod roll;
+#[cfg(test)]
+mod tests;
 mod wanted;
 
 use std::collections::BTreeMap;
@@ -20,7 +24,7 @@ use virtax::{Arrival, Arriving, Client, Machine, NodeName};
 
 pub use machine::{Go, Seen, Standing};
 pub use rehearse::Rehearsed;
-pub use roll::{Halt, Manner, Rolled, Said, Tried};
+pub use roll::{Halt, Leave, Manner, Rolled, Said, Tried};
 pub use virtax::{Phase, Point};
 pub use wanted::Wanted;
 
@@ -75,14 +79,18 @@ impl Fleet {
 
 /// What `work` comes to, unless it takes longer than `most`: a cluster that lost a worker may leave a call without an
 /// answer for ever.
-async fn within<Done, Error: Into<anyhow::Error>>(
+fn within<Done, Error: Into<anyhow::Error>>(
     most: Duration,
     what: &str,
     work: impl Future<Output = Result<Done, Error>>,
-) -> Result<Done> {
-    match timeout(most, work).await {
-        Ok(done) => done.map_err(Into::into).with_context(|| what.to_owned()),
-        Err(_) => bail!("{what}: not within {most:?}"),
+) -> impl Future<Output = Result<Done>> {
+    /* One within another within another would fill a thread's stack. */
+    let work = Box::pin(work);
+    async move {
+        match timeout(most, work).await {
+            Ok(done) => done.map_err(Into::into).with_context(|| what.to_owned()),
+            Err(_) => bail!("{what}: not within {most:?}"),
+        }
     }
 }
 

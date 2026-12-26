@@ -160,6 +160,7 @@ fn manner(soak: u64, wake: bool, unrehearsed: bool) -> Manner {
         go: if wake { Go::Wake } else { Go::Tell },
         soak: Duration::from_millis(soak),
         tried: (!unrehearsed).then(Tried::default),
+        leave: None,
     }
 }
 

@@ -128,7 +128,7 @@ impl Keeper {
 
     /// Finds out how the order has gone so far, which may have been before the machine started anew.
     fn recall(&mut self) {
-        let trial = fs::read(self.place.join(TRIAL_FILE)).ok().and_then(|bytes| Trial::decode(&*bytes).ok());
+        let trial = self.read_trial();
         let of_this = |trial: &Trial| trial.order == self.order.number && trial.build_id == self.kernel.build_id;
         let Some(trial) = trial.filter(|trial| self.trial.is_none() && of_this(trial)) else { return };
         if trial.over && trial.harm.is_empty() {
@@ -183,12 +183,13 @@ impl Keeper {
         }
         let files = unpack(&std::mem::take(&mut order.files))?;
         let fixes = at_once(&files, |file| Fix::open(file, &self.trust))?;
-        let is_new = order.number > self.order.number;
-        self.order = order;
-        if is_new {
+        let (had, before) = (self.wanted(), std::mem::replace(&mut self.order, order).number);
+        if self.order.number > before && self.wanted() == had {
+            self.renumber(before);
+        } else if self.order.number > before {
             (self.trial, self.proven, self.fell) = (None, false, false);
             self.harm.clear();
-            /* It may have been carried out before, and have brought the machine down before it was on the disk. */
+            /* It may have lain ready before, and have brought the machine down. */
             self.recall();
         }
         /* What is no longer wanted goes, from here as from the disk: whoever wants it again has to bring it again. */
@@ -205,13 +206,24 @@ impl Keeper {
         Ok(())
     }
 
-    /// Puts the order on the disk, if it is not there yet. Whoever waits for the kernel to be changed need not wait for
-    /// this: a machine that goes down before it is done starts with the order before, and is told again.
+    /// The same fixes were ordered by another number. How they have gone so far, well or not, goes for that one too.
+    fn renumber(&mut self, before: u64) {
+        let of_that = |trial: &Trial| trial.order == before;
+        if let Some((_, trial)) = self.trial.as_mut().filter(|(_, trial)| of_that(trial)) {
+            trial.order = self.order.number;
+        }
+        if let Some(trial) = self.read_trial().filter(of_that) {
+            self.write_trial(&Trial { order: self.order.number, ..trial });
+        }
+    }
+
+    /// Puts the order on the disk, and the fixes that came with it, if they are not there yet. Whoever waits for the kernel
+    /// to be changed need not wait for this: a machine that starts without one of them says so, and is told again.
     pub fn save(&mut self) {
         let Some(files) = self.unsaved.take() else { return };
         let named = files.iter().map(|(id, file)| (format!("{id}.hotfix"), &**file)).collect::<Vec<_>>();
         let named = named.iter().map(|(name, file)| (&**name, *file)).collect::<Vec<_>>();
-        /* The order comes after the files that it takes, so that it is never there without them. */
+        /* The order comes after the files that it takes, so that it is there without them only while it is on trial. */
         let kept = self.keep(&named).and_then(|()| self.keep(&[(ORDER_FILE, &self.order.encode_to_vec())]));
         self.unkept = match kept {
             Ok(()) => {
@@ -284,8 +296,13 @@ impl Keeper {
         }
     }
 
+    fn read_trial(&self) -> Option<Trial> {
+        fs::read(self.place.join(TRIAL_FILE)).ok().and_then(|bytes| Trial::decode(&*bytes).ok())
+    }
+
+    /// Always with the order that it is of: a machine that goes down is to know what it was that it went down on.
     fn write_trial(&self, trial: &Trial) {
-        if let Err(error) = self.keep(&[(TRIAL_FILE, &trial.encode_to_vec())]) {
+        if let Err(error) = self.keep(&[(ORDER_FILE, &self.order.encode_to_vec()), (TRIAL_FILE, &trial.encode_to_vec())]) {
             say(format_args!("if the machine goes down now, nobody will know why: {error:#}"));
         }
     }
@@ -695,13 +712,31 @@ mod tests {
         let mut keeper = on(&place, kernel("aa"), "1".into());
         keeper.configure(&config(&key))?;
         keeper.begin_trial();
-        assert!(!place.path().join("kept/order").exists());
+        assert!(!place.path().join("kept/hf_1.hotfix").exists());
         /* As it starts, virtax puts the same order there again. */
         let mut again = on(&place, kernel("aa"), "2".into());
         again.configure(&config(&key))?;
         assert!(again.fell && again.order.number == 5);
-        again.take(order(6, &[("hf_1", "aa")], vec![]))?;
+        again.take(order(6, &[], vec![]))?;
         assert!(!again.fell && again.harm.is_empty() && again.lacks().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_machine_went_down_on_is_known_though_its_fixes_were_not_on_the_disk() -> Result<()> {
+        let (place, key) = (tempfile::tempdir()?, Key::from_bytes([1; 32]));
+        let mut keeper = on(&place, kernel("aa"), "1".into());
+        keeper.configure(&config(&key))?;
+        told(&mut keeper, order(5, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
+        keeper.take(order(6, &[("hf_1", "aa"), ("hf_2", "aa")], vec![fix("hf_2", "aa", &key)?]))?;
+        keeper.begin_trial();
+        assert!(!place.path().join("kept/hf_2.hotfix").exists());
+        let mut again = on(&place, kernel("aa"), "2".into());
+        again.configure(&config(&key))?;
+        assert!(again.fell && !again.harm.is_empty());
+        assert_eq!((again.order.number, again.lacks()), (6, vec!["hf_2".to_owned()]));
+        told(&mut again, order(7, &[("hf_1", "aa")], vec![]))?;
+        assert!(!again.fell && again.lacks().is_empty(), "the one from before is still there, and right as it was");
         Ok(())
     }
 
@@ -723,15 +758,19 @@ mod tests {
         assert!(keeper.fell && !keeper.harm.is_empty() && !keeper.trouble.is_empty() && !keeper.is_unsettled());
         assert!(boot("aa", "3")?.fell, "and it stays so");
         told(&mut keeper, order(6, &[("hf_1", "aa")], vec![]))?;
-        assert!(!keeper.fell && keeper.harm.is_empty(), "until there is another order");
+        assert!(keeper.fell && boot("aa", "3")?.fell, "the same by another number is no better");
+        told(&mut keeper, order(7, &[], vec![]))?;
+        assert!(!keeper.fell && keeper.harm.is_empty(), "until something else is wanted");
 
+        told(&mut keeper, order(8, &[("hf_1", "aa")], vec![fix("hf_1", "aa", &key)?]))?;
         keeper.begin_trial();
         keeper.leave();
         assert!(!boot("aa", "4")?.fell, "it was stopped, which is no harm");
         keeper.begin_trial();
         keeper.end_trial(true);
+        told(&mut keeper, order(9, &[("hf_1", "aa")], vec![]))?;
         let mut keeper = boot("aa", "5")?;
-        assert!(keeper.proven);
+        assert!(keeper.proven && keeper.order.number == 9);
         keeper.begin_trial();
         assert!(!boot("aa", "6")?.fell, "it had run on well for long enough before");
         Ok(())
@@ -755,7 +794,9 @@ mod tests {
         assert!(again.harm.is_empty() && !again.fell && !again.proven, "a new kernel is on trial once more");
         told(&mut keeper, order(5, &[("hf_1", "aa")], vec![]))?;
         assert!(!keeper.harm.is_empty(), "the same order again excuses nothing");
-        told(&mut keeper, order(6, &[], vec![]))?;
+        told(&mut keeper, order(6, &[("hf_1", "aa")], vec![]))?;
+        assert!(!keeper.harm.is_empty() && boot("1")?.harm == "it warned", "nor does the same by another number");
+        told(&mut keeper, order(7, &[], vec![]))?;
         assert!(keeper.harm.is_empty() && boot("1")?.harm.is_empty());
         Ok(())
     }

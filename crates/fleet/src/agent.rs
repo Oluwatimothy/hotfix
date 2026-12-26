@@ -9,14 +9,19 @@ use tokio::time::Instant;
 use tokio_stream::StreamExt;
 use virtax::MachineHandle;
 
+/// So many seconds, and in a test a tenth of that: there, whoever does not answer never will.
+const fn seconds(count: u64) -> Duration {
+    Duration::from_millis(count * if cfg!(test) { 100 } else { 1000 })
+}
+
 /// How long a machine that has just been given the agent may take to have it running.
-pub const STARTS_WITHIN: Duration = Duration::from_secs(20);
+pub const STARTS_WITHIN: Duration = seconds(20);
 /// How long one that had it running may take to answer again: its processors may be busy.
-pub const STILL_THERE_WITHIN: Duration = Duration::from_secs(3);
+pub const STILL_THERE_WITHIN: Duration = seconds(3);
 /// The longest that the agent takes over anything it is asked, unless its kernel is no longer well.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+const ANSWERS_WITHIN: Duration = seconds(10);
 /// How long a machine that went down may take until its agent answers again.
-pub const COMES_BACK_WITHIN: Duration = Duration::from_secs(15);
+pub const COMES_BACK_WITHIN: Duration = seconds(15);
 const KNOCK: Duration = Duration::from_millis(20);
 
 async fn call(machine: &MachineHandle, service: &str, method: &str, request: &impl Message) -> Result<Vec<u8>, virtax::Error> {

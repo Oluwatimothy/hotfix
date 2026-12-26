@@ -12,11 +12,11 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, MissedTickBehavior, interval};
-use virtax::{Error, MachineId, Phase};
+use virtax::{MachineId, Phase};
 use virtax_client::api::cluster::event::What;
 use virtax_client::api::cluster::{Event, EventsRequest, changed};
 
-use crate::{Fleet, Go, Halt, Manner, Rehearsed, Rolled, Said, Seen, Standing, Wanted};
+use crate::{Fleet, Go, Halt, Leave, Manner, Rehearsed, Rolled, Said, Seen, Standing, Wanted};
 
 const LOOKS_AT_THE_DIRECTORY: Duration = Duration::from_millis(500);
 /// Everything is looked at again this often, whatever virtax said or did not say.
@@ -46,6 +46,16 @@ pub struct Board {
     pub trouble: Option<String>,
     /// Why the cluster cannot be worked with just now. It is tried again.
     pub cluster: Option<String>,
+}
+
+impl Board {
+    /// Something else is wanted from here on, and until a machine is looked at nobody knows whether it has that.
+    fn begin_anew(&mut self) {
+        self.halted = None;
+        for row in self.machines.values_mut().filter(|row| ["right", "ready", "open"].contains(&row.standing)) {
+            (row.standing, row.why) = ("not", "it has not been looked at since this is wanted".into());
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -129,13 +139,10 @@ struct Now {
     wanted: Wanted,
     /// The directory as it was read last.
     read: Option<Vec<(PathBuf, u64, SystemTime)>>,
-    /// How to go about what is wanted now. Its halt is a new one each time that changes.
+    /// How to go about what is wanted now. Its halt is a new one each time that changes, and so is its leave: until a
+    /// rollout has been through the machines of a kernel, a few at first and then more, and did no harm, none of them gets
+    /// it in another way.
     manner: Manner,
-    /// Whether what is wanted now has been through all machines, a few at first and then more, and did no harm. Until it
-    /// has, nobody gets it in another way.
-    proven: bool,
-    /// Machines that were found not to have it before that.
-    waiting: BTreeSet<MachineId>,
     /// Whether all is to be gone through once nothing else is under way.
     due: bool,
     /// What goes through all, one at a time. It ends when this is dropped, as does what sees to single machines.
@@ -143,51 +150,42 @@ struct Now {
     at_work: JoinSet<Found>,
     /// Machines that are being seen to, and whether something more happened to them since that began.
     busy: BTreeMap<MachineId, bool>,
-    /// Machines that were changed a moment ago, and until when they are on trial.
-    on_trial: VecDeque<(MachineId, Instant)>,
+    /// Machines as they were once they had been changed a moment ago, and until when they are on trial.
+    on_trial: VecDeque<(Seen, Instant)>,
 }
 
 impl Now {
     /// Something else is wanted from here on. What is under way for what was wanted before goes no further.
     fn begin_anew(&mut self) {
         self.manner.halt.call();
-        self.manner.halt = Halt::default();
-        self.proven = false;
-        self.waiting.clear();
+        (self.manner.halt, self.manner.leave) = (Halt::default(), Some(Leave::default()));
+        /* All of them are looked at now, and whoever is still well is on trial with what is wanted next. */
+        self.on_trial.clear();
     }
 
     /// How far to go with a machine that is seen to on its own.
     fn manner_for_one(&self) -> Manner {
-        match (self.wanted.is_empty(), self.proven) {
-            /* Before there is anything wanted, nothing is known of what is not. */
-            (true, _) => Manner::only(Go::Look),
-            (false, false) => Manner::only(Go::Meet),
-            (false, true) => self.manner.clone(),
-        }
-    }
-
-    /// What is wanted has been through all: those that waited for that are free to have it, unless it was no good.
-    fn came_through(&mut self, halt: &Halt) -> BTreeSet<MachineId> {
-        if *halt != self.manner.halt || halt.is_called() {
-            return BTreeSet::new();
-        }
-        self.proven = true;
-        std::mem::take(&mut self.waiting)
+        /* Before there is anything wanted, nothing is known of what is not. */
+        if self.wanted.is_empty() { Manner::only(Go::Look) } else { self.manner.clone() }
     }
 
     fn changed(&mut self, seen: &Seen) {
         if seen.told && seen.machine.phase == Phase::Running {
-            self.on_trial.retain(|(id, _)| *id != seen.machine.id);
-            self.on_trial.push_back((seen.machine.id.clone(), Instant::now() + ON_TRIAL_FOR));
+            self.no_longer_on_trial(&seen.machine.id);
+            self.on_trial.push_back((seen.clone(), Instant::now() + ON_TRIAL_FOR));
         }
     }
 
+    fn no_longer_on_trial(&mut self, id: &MachineId) {
+        self.on_trial.retain(|(seen, _)| seen.machine.id != *id);
+    }
+
     /// Those of them whose turn it is.
-    fn next_on_trial(&mut self) -> Vec<MachineId> {
+    fn next_on_trial(&mut self) -> Vec<Seen> {
         self.on_trial.retain(|(_, until)| *until > Instant::now());
         let count = self.on_trial.len().min(AT_A_TIME);
         self.on_trial.rotate_left(count);
-        self.on_trial.iter().rev().take(count).map(|(id, _)| id.clone()).collect()
+        self.on_trial.iter().rev().take(count).map(|(seen, _)| seen.clone()).collect()
     }
 }
 
@@ -199,9 +197,7 @@ impl Keep {
         let mut now = Now {
             wanted: Wanted::default(),
             read: None,
-            manner: self.manner.clone(),
-            proven: false,
-            waiting: BTreeSet::new(),
+            manner: Manner { leave: Some(Leave::default()), ..self.manner.clone() },
             due: false,
             rolling: JoinSet::new(),
             at_work: JoinSet::new(),
@@ -244,11 +240,8 @@ impl Keep {
                 _ = directory.tick() => self.look_at_the_directory(&mut now),
                 _ = all.tick() => now.due = true,
                 _ = on_trial.tick() => {
-                    for id in now.next_on_trial() {
-                        /* What is being seen to is looked at anyway. */
-                        if !now.busy.contains_key(&id) {
-                            self.see(id, &mut now);
-                        }
+                    for seen in now.next_on_trial() {
+                        self.look_back(seen, &mut now);
                     }
                 }
             }
@@ -301,28 +294,47 @@ impl Keep {
         let (fleet, wanted, how) = (self.fleet.clone(), now.wanted.clone(), now.manner_for_one());
         let halt = now.manner.halt.clone();
         now.at_work.spawn(async move {
-            let machine = match fleet.client.machine(&id).get().await {
-                Ok(machine) if !crate::copy::is_copy(&machine) => machine,
-                Ok(_) | Err(Error::Missing(_)) => return Found::Gone(id),
+            let machine = match fleet.now(&id).await {
+                Ok(Some(machine)) if !crate::copy::is_copy(&machine) => machine,
+                Ok(_) => return Found::Gone(id),
                 Err(error) => {
-                    eprintln!("{id} cannot be looked at: {error}");
+                    eprintln!("{id} cannot be looked at: {error:#}");
                     return Found::Unknown(id);
                 }
             };
-            /* Most are as they should be, and only one that is not has to wait for its turn. */
+            /* Most are as they should be, and only one that is not has to wait for its turn, if it may change now. */
             let mut seen = fleet.see(machine, &wanted, &Manner::only(how.go.min(Go::Meet))).await;
-            let is_to_change = match seen.standing {
-                Standing::Not(_) => true,
-                Standing::Ready | Standing::Open(_) => how.go == Go::Wake && seen.machine.phase == Phase::Hibernated,
-                _ => false,
-            };
-            if is_to_change && how.may_tell() {
-                seen = fleet.see_in_turn(seen.machine, &wanted, &how).await;
+            if how.go >= Go::Tell && seen.is_to_change(how.go) && !how.halt.is_called() && !seen.is_trying(&wanted) {
+                seen.held = seen.kernel().is_some_and(|kernel| how.holds_back(kernel, &wanted).is_some());
+                if !seen.held {
+                    seen = fleet.see_in_turn(seen.machine, &wanted, &how).await;
+                }
             }
             if seen.told && seen.standing.is_well() {
                 tokio::time::sleep(how.soak).await;
-                seen = fleet.look_again(seen, &wanted).await;
+                let Some(again) = fleet.look_again(seen, &wanted, true).await else { return Found::Gone(id) };
+                seen = again;
             }
+            Found::There(Box::new(seen), halt)
+        });
+    }
+
+    /// Looks again at a machine that is on trial. One that was well and no longer answers has been hurt, which a look at
+    /// it alone does not tell.
+    fn look_back(&self, seen: Seen, now: &mut Now) {
+        let id = seen.machine.id.clone();
+        if now.busy.contains_key(&id) {
+            return;
+        }
+        now.busy.insert(id.clone(), false);
+        let (fleet, wanted, halt) = (self.fleet.clone(), now.wanted.clone(), now.manner.halt.clone());
+        now.at_work.spawn(async move {
+            let Some(mut seen) = fleet.look_again(seen, &wanted, false).await else { return Found::Gone(id) };
+            if seen.machine.phase != Phase::Running {
+                seen = fleet.see(seen.machine, &wanted, &Manner::only(Go::Look)).await;
+            }
+            /* That was before, and does not begin another trial. */
+            seen.told = false;
             Found::There(Box::new(seen), halt)
         });
     }
@@ -334,19 +346,15 @@ impl Keep {
         };
         match &found {
             Found::Gone(id) => {
+                now.no_longer_on_trial(id);
                 self.board.send_if_modified(|board| board.machines.remove(id.as_str()).is_some());
             }
             Found::Unknown(_) => {}
             Found::There(seen, halt) => {
                 self.row(seen);
                 now.changed(seen);
-                if seen.untried {
-                    /* It has a kernel that nothing was tried on so far. */
-                    (now.due, now.proven) = (true, false);
-                }
-                if !now.proven && matches!(seen.standing, Standing::Not(_)) {
-                    now.waiting.insert(id.clone());
-                }
+                /* Nothing was tried on its kernel so far, or a rollout is under way and may have missed it. */
+                now.due |= seen.held;
                 if matches!(seen.standing, Standing::Hurt(_)) {
                     /* Those that have not carried it out yet are to stop trying. Or it was something else that did this,
                      * and what is wanted by now may be just what mends it. */
@@ -379,6 +387,7 @@ impl Keep {
 
     fn show(&self, said: &Said, now: &mut Now) {
         match said {
+            Said::Found(seen) => self.row(seen),
             Said::Seen(seen) | Said::Spared(seen) => {
                 self.row(seen);
                 now.changed(seen);
@@ -422,12 +431,7 @@ impl Keep {
                 self.halt(now, halt, "the rehearsal did not go well");
                 None
             }
-            Ok(_) => {
-                for id in now.came_through(halt) {
-                    self.see(id, now);
-                }
-                None
-            }
+            Ok(_) => None,
             /* This is no verdict on the fixes, so all is gone through again before long. */
             Err(error) => Some(format!("the rollout broke off, and is tried again: {error:#}")),
         };
@@ -454,7 +458,7 @@ impl Keep {
                 /* A file that was only touched, or renamed, is no reason to try again what was no good. */
                 if wanted.mark_of_all() != now.wanted.mark_of_all() || now.wanted.is_empty() {
                     now.begin_anew();
-                    self.board.send_modify(|board| board.halted = None);
+                    self.board.send_modify(Board::begin_anew);
                 }
                 self.board.send_modify(|board| board.fixes = wanted.manifests().collect());
                 (now.wanted, now.due) = (wanted, true);
@@ -481,59 +485,5 @@ impl Keep {
             board.trouble = trouble;
             new
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn id(number: usize) -> MachineId {
-        MachineId::from(format!("mch_{number}"))
-    }
-
-    fn now(wanted: Wanted) -> Now {
-        Now {
-            wanted,
-            read: None,
-            manner: Manner { halt: Halt::default(), go: Go::Tell, soak: Duration::ZERO, tried: None },
-            proven: false,
-            waiting: BTreeSet::new(),
-            due: false,
-            rolling: JoinSet::new(),
-            at_work: JoinSet::new(),
-            busy: BTreeMap::new(),
-            on_trial: VecDeque::new(),
-        }
-    }
-
-    #[test]
-    fn nobody_gets_ahead_of_a_rollout() {
-        let mut now = now(Wanted::of_ids(&[("hf_1", "aa")]));
-        assert!(!now.manner_for_one().may_tell(), "it has been through nobody yet");
-        now.waiting.insert(id(1));
-        let before = now.manner.halt.clone();
-        assert_eq!(now.came_through(&before).len(), 1);
-        assert!(now.manner_for_one().may_tell() && now.waiting.is_empty());
-
-        now.begin_anew();
-        now.waiting.insert(id(2));
-        assert!(before.is_called() && !now.manner_for_one().may_tell(), "something else is wanted now");
-        assert!(now.came_through(&before).is_empty() && !now.proven, "that was the rollout of what was wanted before");
-
-        let halt = now.manner.halt.clone();
-        halt.call();
-        assert!(now.came_through(&halt).is_empty() && !now.proven, "it did harm");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn those_on_trial_take_turns_and_are_let_go() {
-        let mut now = now(Wanted::default());
-        now.on_trial = (0..100).map(|number| (id(number), Instant::now() + ON_TRIAL_FOR)).collect();
-        let twice = [now.next_on_trial(), now.next_on_trial()].concat();
-        assert_eq!(twice.len(), 2 * AT_A_TIME);
-        assert_eq!(twice.iter().collect::<BTreeSet<_>>().len(), 100, "each had its turn before any had two");
-        tokio::time::advance(ON_TRIAL_FOR).await;
-        assert!(now.next_on_trial().is_empty() && now.on_trial.is_empty());
     }
 }

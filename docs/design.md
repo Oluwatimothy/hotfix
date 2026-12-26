@@ -110,9 +110,9 @@ agent has answered. **So a sleeping machine that is told of a fix is never seen 
 to a machine that is asleep, so its order lies in a secret of virtax's that the machine gets as a file when it wakes, and
 all machines that need the same one share it.
 
-**A change is on trial for a minute.** What it was is on the disk before it is trusted. If the kernel warns, faults or
-stalls in that minute, the machine is reported as hurt. If the machine goes down, the agent finds the trial unfinished
-after the restart, and says so instead of putting the same thing in again.
+**A change is on trial for a minute.** The trial goes to the disk before the kernel is touched, together with the order
+that it is of. If the kernel warns, faults or stalls in that minute, the machine is reported as hurt. If the machine goes
+down, the agent finds the trial unfinished after the restart, and says so instead of putting the same thing in again.
 
 A kernel that runs into a bug ends the thread it was working for and goes on. That thread may be the agent's, in the
 middle of a change and with all of the agent's state locked. The agent watches for that, answers that the kernel ended it,
@@ -138,16 +138,28 @@ A rollout goes like this:
    nothing leaves. The copy takes the fixes, runs on, gives them up and takes them again. If its kernel warns, crashes
    or does not answer, the rollout ends there, and no machine was touched. This is what virtax makes possible: the copy
    is not a test system that looks like production, but production as it was a second ago.
-3. **Waves** of 1, 4, 16, 64 and so on. After each, the machines run on for a while and are asked again. One that is
-   hurt ends it all. The machines of one host take turns, so that their processors do not all have to stop at once.
+3. **Waves** of 1, 4, 16, 64 and so on, for each kernel by itself: that a fix went well on a hundred machines says
+   nothing of the first one with another kernel. After each wave the machines run on for a while, and then *every*
+   machine that was told so far is asked again, not only those of that wave. One that is hurt ends it all. The machines
+   of one host take turns, so that their processors do not all have to stop at once.
 4. **The sleepers** last. Their order is laid ready, or with `--wake` they are woken, changed, and put back to sleep.
 
 A machine that was hurt keeps that mark. It is only ever told to undo things, until something else is wanted.
 
+**Machines do not wait for a rollout.** One stops halfway through, one is removed, one that slept is woken by its user,
+one does not answer. So each is looked at once more right before its turn. One whose kernel nobody knows, for it slept
+before it was ever asked, comes last, and is told only if the waves of the kernel that it turns out to have are that far
+along. Those that do not answer are asked at the same time as each other, and nobody waits for them. A machine that is
+gone, or that its owner stops meanwhile, is no harm. One that goes down by itself soon after a change is.
+
 `hotfix serve` follows virtax's events, so a machine that is created, woken or started again is seen to as that
 happens. **Only what has been through a whole rollout is given out that way.** While the waves are still on their way, a
 machine that is seen to on its own is only looked at, and gets the fixes once the rollout has ended well. Otherwise it
-would be a way around the waves. A kernel that turns up for the first time has everything rehearsed and rolled out anew.
+would be a way around the waves. A kernel that turns up for the first time has everything rehearsed on it, and begins its
+own waves at one.
+
+The order of a sleeper is a secret, named after the kernels that it is for and what is wanted of each. So one that was
+laid ready for something that is no longer wanted can be told by its name, and is taken away before the next is laid.
 
 It looks at what is on trial every two seconds, and at everything every thirty in case something went unheard.
 After a hurt machine or a bad rehearsal it changes nothing more until the directory changes. An empty directory is taken
@@ -165,6 +177,11 @@ Every state is one of six, and the words are meant exactly:
 - **hurt**: its kernel has reported a fault since the change, or it went down;
 - **left alone**: it brings a kernel of its own.
 
+**What this does not see.** virtax does not say which kernel a machine has, so a sleeper is judged by what Hotfix saw when
+it last ran. One that was stopped, started on a newer kernel and put to sleep, all while no Hotfix looked, is judged by
+the old kernel until it wakes. Then its agent answers for itself. `hotfix serve` hears of each of these steps, and does
+not have that gap.
+
 ## What it costs a cluster
 
 **A rollout captures one machine for each kernel.** virtax write-protects a machine's memory when it captures it, and
@@ -175,7 +192,8 @@ anything; what else the machine does is a little slower for a moment.
 changed, and virtax does not merge layers. A pool that is nearly full makes writes in the guests wait. One rehearsal is
 nothing; hundreds of them on a small pool, as in a test, are.
 
-**A wake takes about 150 ms longer** once a machine has a guest service with a wake hook, whatever that service does.
+**A wake takes about 150 ms longer** once a machine has the agent. virtax waits for the machine's init to answer, some 80
+ms, which it does for any guest service with a wake hook, and then for the agent, some 57 ms.
 
 ## Where virtax got in the way
 

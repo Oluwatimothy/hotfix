@@ -65,10 +65,11 @@ impl Fleet {
     async fn changed(&self, machine: &Machine, wanted: &Wanted, soak: Duration) -> Seen {
         let machine = self.client.machine(&machine.id).get().await.unwrap_or_else(|_| machine.clone());
         /* It is ours alone, so there is nothing it may not be put through. */
-        let how = Manner { halt: Halt::default(), go: Go::Wake, soak, tried: None };
-        let seen = self.see(machine, wanted, &how).await;
+        let how = Manner { halt: Halt::default(), go: Go::Wake, soak, tried: None, leave: None };
+        let seen = self.see(machine.clone(), wanted, &how).await;
         tokio::time::sleep(soak).await;
-        self.look_again(seen, wanted).await
+        let gone = || Seen::new(machine, Standing::Not("it is gone".into()));
+        self.look_again(seen, wanted, true).await.unwrap_or_else(gone)
     }
 
     /// Makes a point like `point`, but with what is wanted in its memory, so that every machine made from it is right

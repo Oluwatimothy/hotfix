@@ -553,7 +553,6 @@ name = "hotfix-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64",
  "hotfix-fix",
  "prost",
  "protox",
@@ -586,6 +585,8 @@ name = "hotfix-fleet"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "bytes",
  "hotfix-agent",
  "hotfix-fix",
  "prost",
@@ -597,6 +598,8 @@ dependencies = [
  "tonic",
  "virtax",
  "virtax-client",
+ "virtax-cluster-proto",
+ "virtax-machine",
  "zstd",
 ]
 

@@ -23,14 +23,34 @@ const KEPT: Duration = Duration::from_secs(15 * 60);
 #[derive(Debug, Default)]
 pub(crate) struct Orders {
     store: Option<StoreId>,
-    /// The number of the last order there is of each mark.
+    /// The number of the last order there is with the same marks.
     last: BTreeMap<String, u64>,
 }
 
-/// An order by its name: what it has a machine have, and its number. A name is given to one order only.
+/// An order by its name: the marks of what it has a machine have, one for each kernel that it is for, and its number. A
+/// name is given to one order only.
 fn read(name: &str) -> Option<(&str, u64)> {
-    let (mark, number) = name.rsplit_once('-')?;
-    Some((mark, number.parse().ok()?))
+    let (marks, number) = name.rsplit_once('-')?;
+    Some((marks, number.parse().ok()?))
+}
+
+fn marks_of(wanted: &Wanted, kernels: &BTreeSet<&str>) -> String {
+    let marks = kernels.iter().map(|kernel| wanted.mark(kernel)).collect::<BTreeSet<_>>();
+    marks.into_iter().collect::<Vec<_>>().join(".")
+}
+
+/// Whether an order with these marks is of what is wanted, on whichever kernels, for a machine with this one.
+pub(crate) fn is_of(marks: &str, wanted: &Wanted, kernel: &str) -> bool {
+    let mut any = wanted.kernels();
+    any.insert(kernel);
+    let any = any.into_iter().map(|kernel| wanted.mark(kernel)).collect::<BTreeSet<_>>();
+    marks.split('.').all(|mark| any.contains(mark))
+}
+
+/// Whether that order has what is wanted on each of `kernels`, and nothing that is not.
+pub(crate) fn does_for(marks: &str, wanted: &Wanted, kernel: &str, kernels: &BTreeSet<&str>) -> bool {
+    let has = marks.split('.').collect::<BTreeSet<_>>();
+    is_of(marks, wanted, kernel) && kernels.iter().all(|kernel| has.contains(&*wanted.mark(kernel)))
 }
 
 /// The order that a machine finds as it wakes or starts.
@@ -54,22 +74,17 @@ impl Fleet {
     }
 
     /// The secret that is the order to have what is wanted on `kernels`, and is not older than the one numbered `after`.
-    pub(crate) async fn kept(
-        &self,
-        wanted: &Wanted,
-        mark: &str,
-        kernels: &BTreeSet<&str>,
-        after: u64,
-    ) -> Result<(SecretRef, u64)> {
+    pub(crate) async fn kept(&self, wanted: &Wanted, kernels: &BTreeSet<&str>, after: u64) -> Result<(SecretRef, u64)> {
+        let marks = marks_of(wanted, kernels);
         /* Whoever wants the same one meanwhile waits for it here, and does not make another. */
         let mut orders = self.orders.lock().await;
         let store = self.store(&mut orders).await?;
-        let secret = |number| SecretRef::new(store.clone(), format!("{mark}-{number}"));
-        if let Some(&last) = orders.last.get(mark).filter(|&&last| last >= after) {
+        let secret = |number| SecretRef::new(store.clone(), format!("{marks}-{number}"));
+        if let Some(&last) = orders.last.get(&marks).filter(|&&last| last >= after) {
             return Ok((secret(last), last));
         }
         let there = self.client.store(&store).get().await?.secrets;
-        let there = there.iter().filter_map(|name| read(name)).filter(|(of, _)| *of == mark).map(|(_, number)| number).max();
+        let there = there.iter().filter_map(|name| read(name)).filter(|(of, _)| *of == marks).map(|(_, number)| number).max();
         let number = match there.filter(|&there| there >= after) {
             Some(there) => there,
             None => {
@@ -81,14 +96,15 @@ impl Fleet {
                 number
             }
         };
-        orders.last.insert(mark.to_owned(), number);
-        Ok((secret(number), number))
+        let secret = secret(number);
+        orders.last.insert(marks, number);
+        Ok((secret, number))
     }
 
-    /// The order of this mark is gone: another run of ours took it for one that is of no use any more.
-    pub(crate) async fn is_gone(&self, mark: &str) {
+    /// That order is gone: another run of ours took it for one that is of no use any more.
+    pub(crate) async fn is_gone(&self, wanted: &Wanted, kernels: &BTreeSet<&str>) {
         let mut orders = self.orders.lock().await;
-        orders.last.remove(mark);
+        orders.last.remove(&marks_of(wanted, kernels));
         orders.store = None;
     }
 
@@ -128,9 +144,9 @@ impl Fleet {
             let kept = kept.map(|secret| secret.name.as_str()).collect::<BTreeSet<_>>();
             for secret in old.iter().filter(|secret| !kept.contains(secret.name.as_str())) {
                 if self.client.store(&store.id).remove(&secret.name).await.is_ok()
-                    && let Some((mark, _)) = read(&secret.name)
+                    && let Some((marks, _)) = read(&secret.name)
                 {
-                    orders.last.remove(mark);
+                    orders.last.remove(marks);
                 }
             }
         }
@@ -147,5 +163,22 @@ mod tests {
         assert_eq!(read("00ff-1700000000000"), Some(("00ff", 1_700_000_000_000)));
         assert_eq!(read("00ff"), None);
         assert_eq!(read("00-ff"), None);
+    }
+
+    #[test]
+    fn an_order_does_for_the_kernels_that_it_was_made_for() {
+        let wanted = Wanted::of_ids(&[("hf_1", "aa"), ("hf_2", "bb")]);
+        let (one, both) = (BTreeSet::from(["aa"]), BTreeSet::from(["aa", "bb"]));
+        let (of_one, of_both) = (marks_of(&wanted, &one), marks_of(&wanted, &both));
+        assert!(does_for(&of_one, &wanted, "aa", &one) && !does_for(&of_one, &wanted, "aa", &both));
+        assert!(does_for(&of_both, &wanted, "aa", &one), "that it has more of what is wanted is no reason for another");
+
+        let later = Wanted::of_ids(&[("hf_1", "aa"), ("hf_3", "bb")]);
+        assert!(!does_for(&of_both, &later, "aa", &one), "what it has for the other kernel is wanted no longer");
+        assert!(is_of(&of_one, &later, "aa") && !is_of(&of_both, &later, "aa"));
+
+        let nothing = Wanted::default();
+        assert!(does_for(&marks_of(&nothing, &one), &nothing, "aa", &one), "to have nothing is an order too");
+        assert!(!is_of(&of_one, &nothing, "aa") && !is_of("", &wanted, "aa"));
     }
 }
