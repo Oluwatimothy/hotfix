@@ -6,6 +6,8 @@ pub mod engine;
 pub mod keeper;
 #[cfg(feature = "service")]
 pub mod kernel;
+#[cfg(feature = "service")]
+pub mod log;
 
 #[cfg(feature = "service")]
 use anyhow::{Context, Result};

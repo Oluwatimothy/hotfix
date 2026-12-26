@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hotfix_fix::{Fix, Kernel, Trust};
 use prost::Message;
 
+use crate::log::{few, say};
 use crate::proto::{self, Order, Probe, Report, Trial};
 use crate::{Config, ORDERED, SPEAKS, engine, kernel, unpack};
 
@@ -117,9 +118,9 @@ impl Keeper {
                 Ok(fix) if fix.manifest.id == id && fix.manifest.kernel == self.kernel => {
                     self.fixes.insert(id, fix);
                 }
-                Ok(_) => println!("{} is another fix than its name says", file.display()),
+                Ok(_) => say(format_args!("{} is another fix than its name says", file.display())),
                 Err(_) if !file.exists() => {}
-                Err(error) => println!("{} is not used: {error:#}", file.display()),
+                Err(error) => say(format_args!("{} is not used: {error:#}", file.display())),
             }
         }
         self.recall();
@@ -224,7 +225,7 @@ impl Keeper {
             Err(error) => format!("the order cannot be kept in {}: {error:#}", self.place.display()),
         };
         if !self.unkept.is_empty() {
-            println!("{}", self.unkept);
+            say(&self.unkept);
         }
     }
 
@@ -285,7 +286,7 @@ impl Keeper {
 
     fn write_trial(&self, trial: &Trial) {
         if let Err(error) = self.keep(&[(TRIAL_FILE, &trial.encode_to_vec())]) {
-            println!("if the machine goes down now, nobody will know why: {error:#}");
+            say(format_args!("if the machine goes down now, nobody will know why: {error:#}"));
         }
     }
 
@@ -297,7 +298,7 @@ impl Keeper {
             && self.harm.is_empty()
         {
             self.harm = format!("{harm} after it was changed");
-            println!("order {}: {}", self.order.number, self.harm);
+            say(format_args!("order {}: {}", self.order.number, self.harm));
         }
         if over {
             self.end_trial(self.harm.is_empty());
@@ -336,7 +337,7 @@ impl Keeper {
             Err(error) => format!("{error:#}"),
         };
         if !self.trouble.is_empty() {
-            println!("order {} is not carried out: {}", self.order.number, self.trouble);
+            say(format_args!("order {} is not carried out: {}", self.order.number, self.trouble));
         }
     }
 
@@ -350,7 +351,7 @@ impl Keeper {
         }
         let lacks = self.lacks();
         if !lacks.is_empty() {
-            bail!("the machine does not have {}", lacks.join(", "));
+            bail!("the machine does not have {}", few(&lacks));
         }
         let wanted = self.wanted();
         let there = engine::look()?;
@@ -398,10 +399,16 @@ impl Keeper {
             let inside = if last.inside.is_empty() { String::new() } else { format!(": {}", last.inside.join(", ")) };
             bail!("nothing was changed, as {}{inside}", last.why);
         }
-        println!(
-            "order {}: on {new:?}, off {off:?}, the processors stood still for {:?}, {} of {} tasks were kept for {:?}",
-            self.order.number, last.stopped, last.kept, last.tasks, last.kept_for
-        );
+        say(format_args!(
+            "order {}: on {}, off {}, the processors stood still for {:?}, {} of {} tasks were kept for {:?}",
+            self.order.number,
+            few(new),
+            few(off),
+            last.stopped,
+            last.kept,
+            last.tasks,
+            last.kept_for
+        ));
         lost(&state)
     }
 
@@ -416,7 +423,7 @@ impl Keeper {
             match start(&self.place, id, program) {
                 Ok(child) => running.push((id.clone(), child)),
                 Err(error) => {
-                    println!("the test of {id} cannot be run: {error:#}");
+                    say(format_args!("the test of {id} cannot be run: {error:#}"));
                     self.probed.insert(id.clone(), Probe::Unknown);
                 }
             }
@@ -527,7 +534,7 @@ fn nanoseconds(time: Duration) -> u64 {
 fn lost(state: &engine::State) -> Result<()> {
     for fix in state.fixes.iter().filter(|fix| fix.on) {
         let lost = fix.functions.iter().filter(|(_, there)| !there).map(|(name, _)| &**name).collect::<Vec<_>>();
-        ensure!(lost.is_empty(), "{} is on, but something else wrote over {}", fix.id, lost.join(", "));
+        ensure!(lost.is_empty(), "{} is on, but something else wrote over {}", fix.id, few(&lost));
     }
     Ok(())
 }

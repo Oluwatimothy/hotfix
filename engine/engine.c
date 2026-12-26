@@ -811,7 +811,7 @@ static void remember(const struct move *move, int result)
 
 static void work(struct work_struct *unused)
 {
-	unsigned int wait_ms = 1000;
+	unsigned int wait_ms = 1000, came = 0, went = 0;
 	struct move *move;
 	struct hotfix *fix;
 	int error;
@@ -842,12 +842,17 @@ static void work(struct work_struct *unused)
 	list_for_each_entry(fix, &fixes, all) {
 		if (!error && fix->move != HOTFIX_STAYS) {
 			fix->on = fix->move == HOTFIX_COMES;
-			pr_info("%s is %s\n", fix->name, fix->on ? "on" : "off");
+			(*(fix->on ? &came : &went))++;
 		}
 		fix->move = HOTFIX_STAYS;
 	}
+	/* One line, however many there are: where the console is a serial port, each
+	 * character holds this processor for some 20 us. */
 	if (error)
 		pr_warn("nothing changed: %s (%d)\n", last.why, error);
+	else if (came || went)
+		pr_info("%u put in, %u taken out, in %lld us\n", came, went,
+			div_s64(move->stopped_ns, 1000));
 	remember(move, error);
 	forget_seen(move);
 	forget_inside(move);

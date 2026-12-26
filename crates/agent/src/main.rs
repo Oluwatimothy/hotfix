@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use hotfix_agent::keeper::Keeper;
+use hotfix_agent::log::say;
 use hotfix_agent::proto::agent_server::{Agent, AgentServer};
 use hotfix_agent::proto::init::guest_server::{Guest, GuestServer};
 use hotfix_agent::proto::init::{ConfigureAnswer, ConfigureRequest, Hook, HookAnswer, HookRequest};
@@ -99,7 +100,7 @@ impl Service {
                 /* Nobody gets at the keeper any more. A new agent finds on the disk what this one was doing. */
                 tokio::spawn(async {
                     tokio::time::sleep(SAYS_SO_FOR).await;
-                    eprintln!("the kernel has ended a thread of the agent in the middle of its work");
+                    say(format_args!("the kernel has ended a thread of the agent in the middle of its work"));
                     std::process::abort()
                 });
                 Err(Status::aborted("the kernel ran into a bug, and ended the agent in the middle of its work"))
@@ -163,11 +164,11 @@ impl Guest for Service {
         configured.mark_unchanged();
         let taken = self.with(|keeper| keeper.take_ordered().map(|()| keeper.settle(AT_A_HOOK))).await?;
         if let Err(error) = taken {
-            println!("the order that lies ready cannot be taken yet: {error:#}");
+            say(format_args!("the order that lies ready cannot be taken yet: {error:#}"));
             let _ = tokio::time::timeout(CONFIGURED_WITHIN, configured.changed()).await;
             self.with(|keeper| {
                 if let Err(error) = keeper.take_ordered() {
-                    println!("the order that lies ready is not taken: {error:#}");
+                    say(format_args!("the order that lies ready is not taken: {error:#}"));
                 }
                 keeper.settle(AT_A_HOOK);
             })
@@ -177,7 +178,7 @@ impl Guest for Service {
         if moment == Hook::BeforeCapture {
             self.with(Keeper::save).await?;
         }
-        println!("{} is settled", moment.as_str_name());
+        say(format_args!("{} is settled", moment.as_str_name()));
         Ok(Response::new(HookAnswer { done: true }))
     }
 }
