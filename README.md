@@ -69,14 +69,17 @@ tcp_sendmsg_locked, in the memory of a running machine
 ```
 
 1. **Forge.** Each file that the commit goes into is compiled twice, with it and without it, just as virtax builds its
-kernel. The functions that came out different are the fix. Every other difference has to be accounted for, or there is no
-fix. 2. **Rehearse.** virtax captures a machine with its memory. The copy runs on a network that nothing leaves, takes the
-fix, gives it up and takes it again. If it warns, hangs or crashes, that is where the rollout ends. 3. **Swap.** The stacks
-of all tasks are walked while the machine runs on, to be sure that nobody is inside an old function. Then all processors
-stop, five bytes at each function become a jump, and they go on. It is all of the fixes in that instant, or none. 4.
-**Waves.** One machine, then 4, 16, 64. After each wave every machine that was told so far is asked how it does. One that is
-hurt ends it for all. 5. **Sleepers and points.** A machine that sleeps gets the fix as it wakes, before virtax shows it as
-running. An old point is made anew, with the fix in its memory.
+   kernel. The functions that came out different are the fix. Every other difference has to be accounted for, or there is no
+   fix.
+2. **Rehearse.** virtax captures a machine with its memory. The copy runs on a network that nothing leaves, takes the fix,
+   gives it up and takes it again. If it warns, hangs or crashes, that is where the rollout ends.
+3. **Swap.** The stacks of all tasks are walked while the machine runs on, to be sure that nobody is inside an old function.
+   Then all processors stop, five bytes at each function become a jump, and they go on. It is all of the fixes in that
+   instant, or none.
+4. **Waves.** One machine, then 4, 16, 64. After each wave every machine that was told so far is asked how it does. One that
+   is hurt ends it for all.
+5. **Sleepers and points.** A machine that sleeps gets the fix as it wakes, before virtax shows it as running. An old point
+   is made anew, with the fix in its memory.
 
 A machine that restarts puts its fixes in by itself. Take a file out of the directory, and that fix is undone everywhere.
 
@@ -109,25 +112,37 @@ You need a virtax cluster (one host with `virtax-install up` will do), the API k
 docker, git, musl-gcc, Rust, the target `x86_64-unknown-linux-musl`, and what a kernel is built with.
 
 ```sh
-cargo install --path crates/cli                      # the command, hotfix
-hotfix key                                           # the key that your fixes are signed with
+# the command, and the key that your fixes are signed with
+cargo install --path crates/cli
+hotfix key
 
-setup/agent registry.example/hotfix-agent:1          # builds the agent, and prints a block for your cluster.toml
-virtax-install up cluster.toml                       # with that block in it
+# builds the agent, and prints a block for your cluster.toml
+setup/agent registry.example/hotfix-agent:1
 
-setup/kernel 0.1.21 ~/hotfix-kernel                  # the kernel of your virtax, once more, and Linux's history
+# with that block in it
+virtax-install up cluster.toml
+
+# builds the kernel of your virtax once more, and gets Linux's history
+setup/kernel 0.1.21 ~/hotfix-kernel
 . ~/hotfix-kernel/env
 ```
 
 Then make a fix, look at it, and have the cluster take it:
 
 ```sh
+# a small test that tells a kernel with the fix from one without it
+musl-gcc -Os -static -s -o probes/keyctl probes/keyctl.c
+
+# a commit of the stable branch, or files with patches
 mkdir fixes
-musl-gcc -Os -static -s -o probes/keyctl probes/keyctl.c    # tells a kernel that has the fix from one that needs it
-hotfix forge keyctl 5e6bf97cb --probe probes/keyctl -o fixes/    # a commit of the stable branch, or files with patches
+hotfix forge keyctl 5e6bf97cb --probe probes/keyctl -o fixes/
 hotfix show fixes/keyctl-*.hotfix
-hotfix status fixes/                                 # how every machine stands; changes nothing
-hotfix roll fixes/                                   # rehearse, then roll out in waves
+
+# how every machine stands; this changes nothing
+hotfix status fixes/
+
+# rehearse, then roll out in waves
+hotfix roll fixes/
 ```
 
 `hotfix` rolls out to every machine that your API key can see. `tests/cluster/live.sh` tries all of this on a cluster with
@@ -160,7 +175,7 @@ Fixes need no change to the machines' images. The machines need no network.
 
 ## What is where
 
-| | |
+| directory | |
 |---|---|
 | [`engine/`](engine) | the kernel module that swaps functions |
 | [`crates/forge`](crates/forge) | makes fixes out of commits |

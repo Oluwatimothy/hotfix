@@ -163,9 +163,8 @@ Measuring was worth it for these alone, and so was having the code read against 
 - **A machine that was stopped in its sleep looked as if the fix had brought it down,** if it had been put to sleep within a
   minute of the change. The first repair was not enough. It took the open trial off the disk, but did not see to it that the
   disk had that before the capture. `live.sh` stops such a machine in its sleep, and it said so.
-- **Harm that came of an undo closed a machine for good.** It was marked as hurt, and what hurt it is not given to it again.
-  But what had been asked of it was nothing at all, and that is part of whatever else is ever wanted. It is told to have
-  fixes again.
+- **A machine that was hurt while its fixes were taken out never got any again.** What hurt a machine is not given to it a
+  second time. But what this one had been told to have was nothing, and nothing is part of whatever is wanted later.
 - **`hotfix roll | head` ended in the middle of a rollout,** when nobody was there to print to any more.
 - **An undo that had failed once was refused from then on,** and kept the undo from the other machines as well. That
   showed when the three machines above were put right.
