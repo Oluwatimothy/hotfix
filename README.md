@@ -14,7 +14,7 @@ processors stood still for 1.3 ms, and not one connection dropped.
   <img alt="hotfix roll fixes/: a rehearsal on a copy, then six machines with 232 fixes in force, one after the other, while Postgres goes on answering." src="docs/pictures/roll-light.gif">
 </picture>
 
-[Run it](#run-it) · [How it works](docs/design.md) · [What was measured](docs/measured.md)
+**[Watch the film, 2:15](https://youtu.be/hEu9lqHqe8k)** · [Run it](#run-it) · [How it works](docs/design.md) · [What was measured](docs/measured.md)
 
 ## Why
 
