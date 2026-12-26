@@ -1,6 +1,8 @@
 //! What runs inside each machine, and the protocol it is spoken to in.
 
 #[cfg(feature = "service")]
+mod disk;
+#[cfg(feature = "service")]
 pub mod engine;
 #[cfg(feature = "service")]
 pub mod keeper;
@@ -8,6 +10,8 @@ pub mod keeper;
 pub mod kernel;
 #[cfg(feature = "service")]
 pub mod log;
+#[cfg(feature = "service")]
+mod many;
 
 #[cfg(feature = "service")]
 use anyhow::{Context, Result};
