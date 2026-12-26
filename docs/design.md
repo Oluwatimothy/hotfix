@@ -79,10 +79,13 @@ in one instant or none of it does.
    task that sleeps in there is woken as if by a signal, which is how livepatch does it. Nearly every system call is then
    begun again without the program knowing. A few, such as `epoll_wait`, answer `EINTR`, as they do to a program that was
    stopped and goes on.
-4. **The stop.** The processors are stopped together. Only tasks whose count has moved since step 2 are walked again,
+4. **The pages.** After a capture or a wake, the first write to each page waits for the host, some 70 µs each time. So
+   each page that is about to change gets one of its own bytes written over itself while the machine still runs on. With
+   243 fixes that took the stop of a machine that had just been captured from 47 ms down to 1.6 ms.
+5. **The stop.** The processors are stopped together. Only tasks whose count has moved since step 2 are walked again,
    so how long the machine stands still does not grow with how many tasks it has. If somebody is inside after all,
    nothing is written, and it starts over.
-5. **The write.** Five bytes at each function become a jump. Non-maskable interrupts cannot be held off even now, and
+6. **The write.** Five bytes at each function become a jump. Non-maskable interrupts cannot be held off even now, and
    what they run may be just what is being written. So the first byte becomes a breakpoint, then the other four are
    written, then the first, and between the steps every processor drops what it has fetched. An interrupt that comes by
    meanwhile traps, and is sent on to the new function.
@@ -114,6 +117,11 @@ after the restart, and says so instead of putting the same thing in again.
 A kernel that runs into a bug ends the thread it was working for and goes on. That thread may be the agent's, in the
 middle of a change and with all of the agent's state locked. The agent watches for that, answers that the kernel ended it,
 and starts anew.
+
+**It says little.** What a service writes goes out through the machine's serial port, one trip to the host for each
+character, and the kernel does not let go of the processor before the last one is out. One line that named 243 fixes held
+up a database for 110 ms, a hundred times as long as putting them in. No line of the agent is longer than 240 characters
+now, and the engine writes one for each change, not for each fix.
 
 A fix can bring its own test, a small program that tries the fault. The agent runs it after each change. A kernel that
 has the fix in force and still fails its test is reported as hurt.
@@ -155,8 +163,9 @@ Every state is one of six, and the words are meant exactly:
 
 ## What it costs a cluster
 
-**A rollout captures one machine for each kernel.** virtax write-protects a machine's memory when it captures it, so a
-change right after that waits for pages to be copied. The fleet leaves half a second between the two.
+**A rollout captures one machine for each kernel.** virtax write-protects a machine's memory when it captures it, and
+each page is copied as it is written to for the first time after that. The engine sees to its own pages before it stops
+anything; what else the machine does is a little slower for a moment.
 
 **A capture takes room in the storage pool**: at least two segments of 64 MiB for each disk, even when next to nothing
 changed, and virtax does not merge layers. A pool that is nearly full makes writes in the guests wait. One rehearsal is
@@ -166,7 +175,7 @@ nothing; hundreds of them on a small pool, as in a test, are.
 
 ## Where virtax got in the way
 
-Three things cost some time, and may be of use to whoever works on virtax. All are in 0.1.21.
+Four things cost some time, and may be of use to whoever works on virtax. All are in 0.1.21.
 
 **A machine that gets its first guest service before it runs never gets that service's files.** When a worker takes up a
 machine that sleeps or comes out of a point, it notes every service that is configured by then as given
@@ -182,3 +191,8 @@ a copy that is to reach nobody needs a network of its own. Hotfix makes one for 
 One that only the machine inside a point has can be, and a machine that is made from the point afterwards starts, but names
 a secret that is gone. An order that waits in there would be lost that way, so Hotfix looks at the machines and then at the
 points before it takes an old one away.
+
+**A guest service that writes a long line stops one processor of the machine.** Its output goes to `ttyS0`, and the
+interrupt handler for the emulated 8250 sends all that is waiting, one `outb` and one exit after another. 5.7 KB took
+100 to 110 ms, in which nothing else ran on that processor. A console that takes a whole buffer at once ought not to have
+that.

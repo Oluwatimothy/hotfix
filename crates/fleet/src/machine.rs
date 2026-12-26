@@ -261,8 +261,11 @@ impl Fleet {
         let given = !self.has_agent(&seen.machine);
         if given {
             if how.go < Go::Meet {
-                let taken_off = config.is_none() && known;
-                let why = if taken_off { "its agent was taken off it, whatever it had" } else { "it does not have the agent" };
+                let why = match config {
+                    Some(_) => "its agent heeds another key than yours",
+                    None if known => "its agent was taken off it, whatever it had",
+                    None => "it does not have the agent",
+                };
                 return Ok(Standing::Not(why.into()));
             }
             seen.machine = self.give(&seen.machine.id, true).await?;
