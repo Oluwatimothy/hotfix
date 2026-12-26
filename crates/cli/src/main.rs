@@ -1,5 +1,13 @@
 //! `hotfix`: fixes the kernels of a virtax cluster's machines without restarting one.
 
+/// Prints a line. A rollout does not end in the middle because nobody reads that any more.
+macro_rules! tell {
+    ($($what:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($what)*);
+    }};
+}
+
 mod fleet;
 mod forge;
 mod keys;

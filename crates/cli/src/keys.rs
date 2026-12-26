@@ -31,7 +31,7 @@ pub fn show() -> Result<ExitCode> {
         make(&file)?;
         eprintln!("made the key {}; here is its public half, which is what machines are told to trust", file.display());
     }
-    println!("{}", read()?.public());
+    tell!("{}", read()?.public());
     Ok(ExitCode::SUCCESS)
 }
 

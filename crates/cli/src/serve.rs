@@ -64,7 +64,7 @@ pub async fn serve(args: &WantedArgs, listen: SocketAddr, manner: Manner) -> Res
     let trust = Trust::read(args.trust()?.iter().map(String::as_str))?;
     let (board, seen) = watch::channel(Board::default());
     let listener = TcpListener::bind(listen).await.with_context(|| format!("{listen} cannot be listened on"))?;
-    println!("keeping the fleet as {} says, and showing it on http://{}", args.fixes.display(), listener.local_addr()?);
+    tell!("keeping the fleet as {} says, and showing it on http://{}", args.fixes.display(), listener.local_addr()?);
     if !listen.ip().is_loopback() {
         eprintln!("whoever reaches {listen} can read there which machines are not fixed yet");
     }

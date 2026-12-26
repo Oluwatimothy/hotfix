@@ -62,22 +62,26 @@ pub fn forge(args: &ForgeArgs) -> Result<ExitCode> {
 }
 
 fn describe(manifest: &Manifest) {
-    println!("{}  {}  for Linux {}, build {}", manifest.name, manifest.id, manifest.kernel.release, manifest.kernel.build_id);
+    tell!("{}  {}  for Linux {}, build {}", manifest.name, manifest.id, manifest.kernel.release, manifest.kernel.build_id);
     for commit in &manifest.commits {
         let needed = if commit.needed { "  (needed for it)" } else { "" };
-        println!("  {}  {}{needed}", &commit.id[..commit.id.len().min(12)], commit.title);
+        tell!("  {}  {}{needed}", &commit.id[..commit.id.len().min(12)], commit.title);
     }
     if let Some(why) = &manifest.needless {
-        println!("  nothing to do: {why}");
+        tell!("  nothing to do: {why}");
     }
     for function in &manifest.functions {
-        println!(
+        tell!(
             "  {}  {} at {:#x}, {} bytes, now {}",
-            function.file, function.name, function.address, function.size, function.new_size
+            function.file,
+            function.name,
+            function.address,
+            function.size,
+            function.new_size
         );
     }
     if manifest.probe.is_some() {
-        println!("  brings its own test");
+        tell!("  brings its own test");
     }
 }
 

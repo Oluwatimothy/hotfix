@@ -97,8 +97,8 @@ fn printing() -> (mpsc::Sender<Said>, tokio::task::JoinHandle<()>) {
     let printing = tokio::spawn(async move {
         while let Some(said) = said.recv().await {
             match &said {
-                Said::Rehearsed(rehearsed) => println!("{}", rehearsal(rehearsed)),
-                Said::Seen(seen) => println!("{}", line(seen)),
+                Said::Rehearsed(rehearsed) => tell!("{}", rehearsal(rehearsed)),
+                Said::Seen(seen) => tell!("{}", line(seen)),
                 /* What becomes of the first is still to come, and the others are counted at the end. */
                 Said::Found(_) | Said::Spared(_) => {}
             }
@@ -120,7 +120,7 @@ fn sum(rolled: &Rolled) -> ExitCode {
             parts.push(format!("{count} {what}"));
         }
     }
-    println!("{}", parts.join(", "));
+    tell!("{}", parts.join(", "));
     if rolled.open + rolled.not + rolled.hurt + rolled.spared == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
@@ -146,7 +146,7 @@ pub async fn rehearse(args: &WantedArgs, on: &str, soak: Duration) -> Result<Exi
     let (fleet, wanted) = (args.fleet().await?, args.read_some()?);
     let work = async { fleet.rehearse(&fleet.client.machine(on).get().await?, &wanted, soak).await };
     let rehearsed = cleanly(&fleet, work).await?;
-    println!("{}", rehearsal(&rehearsed));
+    tell!("{}", rehearsal(&rehearsed));
     Ok(if rehearsed.went_well() && rehearsed.fixes > 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
@@ -164,17 +164,17 @@ pub async fn bake(args: &WantedArgs, points: &[String], soak: Duration) -> Resul
         let mut stale = fleet.stale_points(&wanted).await?;
         stale.retain(|point| points.is_empty() || points.iter().any(|asked| is(point, asked)));
         if stale.is_empty() {
-            println!("every one of them has the fixes in its memory, or was made anew with them");
+            tell!("every one of them has the fixes in its memory, or was made anew with them");
         }
         let mut all = ExitCode::SUCCESS;
         for point in stale {
             let begun = Instant::now();
             match fleet.bake(&point, &wanted, soak).await {
                 Ok(new) => {
-                    println!("{}  {:<20} is now {new}  ({:.0} ms)", point.id, point.name, begun.elapsed().as_secs_f64() * 1e3)
+                    tell!("{}  {:<20} is now {new}  ({:.0} ms)", point.id, point.name, begun.elapsed().as_secs_f64() * 1e3)
                 }
                 Err(error) => {
-                    println!("{}  {:<20} stays as it is: {error:#}", point.id, point.name);
+                    tell!("{}  {:<20} stays as it is: {error:#}", point.id, point.name);
                     all = ExitCode::FAILURE;
                 }
             }
