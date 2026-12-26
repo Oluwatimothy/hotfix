@@ -1,6 +1,6 @@
 //! One machine: how it stands against what is wanted, and getting it there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -109,14 +109,17 @@ impl Seen {
 
     /// The number of the last order that it may have got.
     fn last_order(&self) -> u64 {
-        let label = self.machine.labels.get(ORDER).and_then(|number| number.parse().ok()).unwrap_or(0);
-        self.report.as_ref().map_or(0, |report| report.order).max(label)
+        self.report.as_ref().map_or(0, |report| report.order).max(order_on(&self.machine.labels))
     }
 
     /// Why what is wanted is no good for it, if that was found.
     fn hurt_by(&self, mark: &str) -> Option<&str> {
         self.machine.labels.get(HURT)?.strip_prefix(mark)?.strip_prefix(": ")
     }
+}
+
+fn order_on(labels: &BTreeMap<String, String>) -> u64 {
+    labels.get(ORDER).and_then(|number| number.parse().ok()).unwrap_or(0)
 }
 
 /// The number of an order given now, higher than that of any one before.
@@ -199,19 +202,22 @@ impl Fleet {
 
     /// Writes our labels on the machine, or takes them off, beside the others that it has by now.
     async fn label(&self, seen: &mut Seen, ours: &[(&str, Option<String>)]) -> Result<()> {
-        let is_so = |labels: &std::collections::BTreeMap<String, String>| {
-            ours.iter().all(|(key, value)| labels.get(*key) == value.as_ref())
-        };
+        let is_so = |labels: &BTreeMap<String, String>| ours.iter().all(|(key, value)| labels.get(*key) == value.as_ref());
         if is_so(&seen.machine.labels) {
             return Ok(());
         }
         let handle = self.client.machine(&seen.machine.id);
         let mut labels = handle.get().await?.labels;
+        let last = order_on(&labels);
         for (key, value) in ours {
             match value {
                 Some(value) => labels.insert((*key).to_owned(), value.clone()),
                 None => labels.remove(*key),
             };
+        }
+        /* Whoever has told it something since it was looked at writes down what came of that. */
+        if last > order_on(&labels).max(seen.last_order()) {
+            return Ok(());
         }
         seen.machine = handle.update().labels(labels).await?;
         Ok(())

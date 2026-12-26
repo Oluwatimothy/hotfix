@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use virtax::{Machine, Phase};
@@ -163,6 +163,29 @@ impl Fleet {
         Ok(machines)
     }
 
+    /// Sees to a machine once it is its turn, if that may change it.
+    pub(crate) async fn see_in_turn(&self, machine: Machine, wanted: &Wanted, how: &Manner) -> Seen {
+        let turn = self.turn_of(&machine, how).await;
+        self.see_for_a_turn(turn, machine, wanted, how).await
+    }
+
+    async fn turn_of(&self, machine: &Machine, how: &Manner) -> Option<OwnedSemaphorePermit> {
+        if how.go < Go::Tell || machine.phase != Phase::Running {
+            return None;
+        }
+        self.turns.on(machine.on.as_ref()).acquire_owned().await.ok()
+    }
+
+    async fn see_for_a_turn(&self, turn: Option<OwnedSemaphorePermit>, machine: Machine, wanted: &Wanted, how: &Manner) -> Seen {
+        let long = TURN + TURN_FOR_EACH * u32::try_from(wanted.manifests().count()).unwrap_or(u32::MAX);
+        let mut seen = pin!(self.see(machine, wanted, how));
+        if let Ok(seen) = timeout(long, &mut seen).await {
+            return seen;
+        }
+        drop(turn);
+        seen.await
+    }
+
     /// Sees to many machines at a time, and says how each stands as soon as it is known.
     pub async fn see_all(
         &self,
@@ -171,25 +194,15 @@ impl Fleet {
         how: &Manner,
         says: Option<&mpsc::Sender<Said>>,
     ) -> Vec<Seen> {
-        let (slots, mut turns) = (Arc::new(Semaphore::new(AT_ONCE)), BTreeMap::<_, Arc<Semaphore>>::new());
+        let slots = Arc::new(Semaphore::new(AT_ONCE));
         let (mut at_work, mut whose) = (JoinSet::new(), BTreeMap::new());
-        let long = TURN + TURN_FOR_EACH * u32::try_from(wanted.manifests().count()).unwrap_or(u32::MAX);
         for machine in machines {
-            let changes = how.go >= Go::Tell && machine.phase == Phase::Running;
-            let turn = changes.then(|| turns.entry(machine.on.clone()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone());
             let (fleet, wanted, how, slots, its) = (self.clone(), wanted.clone(), how.clone(), slots.clone(), machine.clone());
             let task = at_work.spawn(async move {
-                let turn = match &turn {
-                    Some(turn) => turn.acquire().await.ok(),
-                    None => None,
-                };
+                /* The turn first: those that wait for one worker are not to have all the slots. */
+                let turn = fleet.turn_of(&machine, &how).await;
                 let _slot = slots.acquire().await;
-                let mut seen = pin!(fleet.see(machine, &wanted, &how));
-                if let Ok(seen) = timeout(long, &mut seen).await {
-                    return seen;
-                }
-                drop(turn);
-                seen.await
+                fleet.see_for_a_turn(turn, machine, &wanted, &how).await
             });
             whose.insert(task.id(), its);
         }

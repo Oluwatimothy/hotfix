@@ -104,5 +104,25 @@ check "and none of them had to start anew"               all runs_on "${machines
 
 check "it is taken back"                                 rolls "$place/none" --undo-all
 check "no machine has it"                                all has_it_not "${machines[@]}"
+
+# And now a directory that is kept to, with the next change coming while the last one is still watched.
+until_so() { local end=$((SECONDS + $1)); shift; until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep .1; done; }
+changed_one() { for first in "${machines[@]}"; do has_it "$first" || return 0; done; return 1; }
+mkdir "$place/kept"; cp "$place"/pipe/* "$place/kept"
+hotfix serve "$place/kept" --listen 127.0.0.1:0 --soak 5000 > "$place/served" 2>&1 & serving=$!
+check "the keeper has it on every machine"               until_so 60 all has_it "${machines[@]}"
+cp "$place"/later/* "$place/kept"; rm "$place"/kept/pipe*
+check "it goes on to the next, one machine first"        until_so 30 changed_one
+sleep 2.5
+check "and to no other for as long as that is watched"   all untouched "${machines[@]}"
+inside "$first" dd if=/dev/zero of=/dev/null bs=4243 count=1 > /dev/null || true
+sleep 6
+check "nor once that one is hurt"                        all untouched "${machines[@]}"
+cp "$place"/pipe/* "$place/kept"; rm "$place"/kept/later*
+check "it has the right one back on all of them"         until_so 60 all has_it "${machines[@]}"
+check "and none of them had to start anew"               all runs_on "${machines[@]}"
+kill $serving; wait $serving 2> /dev/null || true
+check "it is taken back"                                 rolls "$place/none" --undo-all
+check "no machine has it"                                all has_it_not "${machines[@]}"
 [ $failed = 0 ] && echo "all of it went as it should"
 exit $failed

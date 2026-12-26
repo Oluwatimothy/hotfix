@@ -145,7 +145,11 @@ A rollout goes like this:
 A machine that was hurt keeps that mark. It is only ever told to undo things, until something else is wanted.
 
 `hotfix serve` follows virtax's events, so a machine that is created, woken or started again is seen to as that
-happens. It looks at what is on trial every two seconds, and at everything every thirty in case something went unheard.
+happens. **Only what has been through a whole rollout is given out that way.** While the waves are still on their way, a
+machine that is seen to on its own is only looked at, and gets the fixes once the rollout has ended well. Otherwise it
+would be a way around the waves. A kernel that turns up for the first time has everything rehearsed and rolled out anew.
+
+It looks at what is on trial every two seconds, and at everything every thirty in case something went unheard.
 After a hurt machine or a bad rehearsal it changes nothing more until the directory changes. An empty directory is taken
 for a mistake: to take every fix away, one has to say so (`hotfix roll --undo-all`).
 

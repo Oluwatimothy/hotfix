@@ -9,13 +9,14 @@ mod rehearse;
 mod roll;
 mod wanted;
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
-use virtax::{Arrival, Arriving, Client, Machine};
+use virtax::{Arrival, Arriving, Client, Machine, NodeName};
 
 pub use machine::{Go, Seen, Standing};
 pub use rehearse::Rehearsed;
@@ -39,6 +40,18 @@ pub struct Fleet {
     /// What tells the copies of this run from those of another.
     run: String,
     orders: Arc<Mutex<Orders>>,
+    turns: Turns,
+}
+
+/// Whose turn it is on each worker, whatever it is that sees to its machines.
+#[derive(Clone, Debug, Default)]
+struct Turns(Arc<std::sync::Mutex<BTreeMap<Option<NodeName>, Arc<Semaphore>>>>);
+
+impl Turns {
+    fn on(&self, worker: Option<&NodeName>) -> Arc<Semaphore> {
+        let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.entry(worker.cloned()).or_insert_with(|| Arc::new(Semaphore::new(1))).clone()
+    }
 }
 
 impl Fleet {
@@ -56,7 +69,7 @@ impl Fleet {
             .with_context(|| format!("the cluster's configuration has no guest service {service:?}: see the README"))?;
         let begun = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let run = format!("{begun:x}-{}", std::process::id());
-        Ok(Self { client, service: service.to_owned(), trust, run, orders: Arc::default() })
+        Ok(Self { client, service: service.to_owned(), trust, run, orders: Arc::default(), turns: Turns::default() })
     }
 }
 
