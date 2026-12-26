@@ -10,11 +10,18 @@
  *	musl-gcc -Os -static -s -o keyctl keyctl.c
  */
 #include <errno.h>
-#include <linux/keyctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include "keyctl.h"
+
+/* As <linux/keyctl.h> has it, which musl-gcc does not find. */
+#define KEY_SPEC_PROCESS_KEYRING -2
+#define KEYCTL_PKEY_VERIFY 28
+struct keyctl_pkey_params {
+	int key_id;
+	unsigned int in_len, in2_len, spare[7];
+};
 
 static int verifies(int key, unsigned int length)
 {
