@@ -43,6 +43,20 @@ keyctl  hf_1ac51c6ff4716d24  for Linux 6.18.66, build 56a908eb5adcb0a3f680997d52
 forged fixes/keyctl-56a908eb5adc.hotfix in 6.4 s
 ```
 
+## The commands
+
+```sh
+hotfix forge keyctl 5e6bf97cb -o fixes/   # a commit becomes a fix, or you hear why it can't
+hotfix show fixes/keyctl-*.hotfix         # what it changes in the kernel
+hotfix rehearse fixes/ --on MACHINE       # try it on a copy of a machine, and only there
+hotfix roll fixes/                        # rehearse, then fix every machine, a few at a time
+hotfix status fixes/                      # how every machine stands, as its kernel says now
+hotfix bake fixes/                        # fix the points that new machines are made from
+hotfix serve fixes/                       # keep the cluster that way, and show it on a page
+```
+
+`fixes/` is a directory, and what is in it is what is in force. To undo a fix, take its file out and roll again.
+
 ## What is new here
 
 - **Live patching for a kernel that has no support for it.** Linux's own livepatch needs a function tracer, and virtax's
